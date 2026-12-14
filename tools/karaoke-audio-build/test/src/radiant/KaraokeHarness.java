@@ -16,7 +16,9 @@ import java.util.Random;
 public final class KaraokeHarness {
     static final int SR = 44100;
     static final int HOP = 90112;
+    static final int DISPATCH_LEAD = 90112 + 512 + 16384;
     static final int TOGGLE_XFADE = 1323;
+    static final int WET_FADE = 2205; // 50 ms WET_RAMP_SEC
     static final int LAG_MAX = 2 * HOP + 512 + 16384;
 
     static int failures = 0;
@@ -57,12 +59,18 @@ public final class KaraokeHarness {
         long maxCallNanos = 0L;
         final List<Long> callNanos = new ArrayList<Long>();
         boolean measure = false;
+        boolean syncWorker = false;
+        long nextDispatchGuess = 0L;
+        int expectedCompleted = 0;
+        boolean prevEnabled = true;
         int amp = 20000;
 
         Run(long seed) throws Exception {
             rnd = new Random(seed);
             p.configure(new AudioFormat(SR, 2, 2));
             p.flush();
+            prevEnabled = KaraokeBridge.enabled;
+            expectedCompleted = KaraokeBridge.completedCalls;
             newSegment();
         }
 
@@ -72,6 +80,17 @@ public final class KaraokeHarness {
         }
 
         void feed(int frames) {
+            boolean curEnabled = KaraokeBridge.enabled;
+            if (syncWorker) {
+                if (!prevEnabled && curEnabled) {
+                    nextDispatchGuess = seg.out.frames();
+                    expectedCompleted = KaraokeBridge.completedCalls;
+                } else if (prevEnabled && !curEnabled) {
+                    expectedCompleted = KaraokeBridge.completedCalls;
+                }
+            }
+            prevEnabled = curEnabled;
+
             ByteBuffer bb = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN);
             for (int i = 0; i < frames * 2; i++) {
                 short v = (short) (rnd.nextInt(2 * amp + 1) - amp);
@@ -88,6 +107,17 @@ public final class KaraokeHarness {
             }
             check(!bb.hasRemaining(), "input not fully consumed");
             drain();
+
+            if (syncWorker && curEnabled) {
+                while (seg.in.frames() >= nextDispatchGuess + DISPATCH_LEAD) {
+                    nextDispatchGuess += HOP;
+                    expectedCompleted++;
+                }
+                long waitEnd = System.currentTimeMillis() + 1000L;
+                while (KaraokeBridge.completedCalls < expectedCompleted && System.currentTimeMillis() < waitEnd) {
+                    try { Thread.sleep(1L); } catch (InterruptedException ignored) { break; }
+                }
+            }
         }
 
         void drain() {
@@ -104,6 +134,8 @@ public final class KaraokeHarness {
 
         void flush() {
             p.flush();
+            nextDispatchGuess = 0L;
+            expectedCompleted = KaraokeBridge.completedCalls;
             newSegment();
         }
 
@@ -118,6 +150,9 @@ public final class KaraokeHarness {
         KaraokeBridge.gBacking = 1f;
         KaraokeBridge.gInst = 1f;
         KaraokeBridge.delayMs = 0L;
+        KaraokeBridge.firstHopDelayMs = 0L;
+        KaraokeBridge.stallOnCall = 0;
+        KaraokeBridge.stallDelayMs = 0L;
         KaraokeBridge.failEvery = 0;
         KaraokeBridge.legacyRelay = false;
         KaraokeBridge.resetStats();
@@ -216,6 +251,7 @@ public final class KaraokeHarness {
         resetBridge();
         KaraokeBridge.delayMs = delayMs;
         Run r = new Run(2);
+        r.syncWorker = true;
         Random ev = new Random(22);
         long total = 0;
         while (total < 40L * SR) {
@@ -229,9 +265,9 @@ public final class KaraokeHarness {
         long eosMs = (System.nanoTime() - t0) / 1000000L;
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "EOS conservation");
-        int bad = mismatches(s, TOGGLE_XFADE, s.out.frames(), K, 1, "K");
+        int bad = mismatches(s, WET_FADE, s.out.frames(), K, 1, "K");
         check(bad == 0, "output must be K everywhere after the toggle fade, including the EOS tail");
-        int fadeDiff = mismatches(s, 0, TOGGLE_XFADE, K, 1, "fade-in (expected to differ)");
+        int fadeDiff = mismatches(s, 0, WET_FADE, K, 1, "fade-in (expected to differ)");
         check(fadeDiff > 0, "toggle-on fade-in should start from dry");
         check(KaraokeBridge.instCalls == 0, "Inst pass must not run when gB == gI");
         check(KaraokeBridge.tailCalls == 1, "expected exactly one tail call, got " + KaraokeBridge.tailCalls);
@@ -247,6 +283,7 @@ public final class KaraokeHarness {
         KaraokeBridge.gBacking = 0.5f;
         KaraokeBridge.gInst = 1f;
         Run r = new Run(3);
+        r.syncWorker = true;
         Random ev = new Random(33);
         long total = 0;
         while (total < 20L * SR) {
@@ -262,7 +299,7 @@ public final class KaraokeHarness {
                 return o - 0.5 * (o / 2) + 0.5 * (o / 4);
             }
         };
-        int bad = mismatches(s, 2205 + TOGGLE_XFADE, s.out.frames(), mix, 2, "3-stem");
+        int bad = mismatches(s, 2205 + WET_FADE, s.out.frames(), mix, 2, "3-stem");
         check(bad == 0, "3-stem mix");
         check(KaraokeBridge.instCalls == KaraokeBridge.calls, "every hop should request I ("
                 + KaraokeBridge.instCalls + "/" + KaraokeBridge.calls + ")");
@@ -276,6 +313,7 @@ public final class KaraokeHarness {
         KaraokeBridge.gInst = 1f;
         KaraokeBridge.legacyRelay = true;
         r = new Run(4);
+        r.syncWorker = true;
         total = 0;
         while (total < 10L * SR) {
             int n = randomBufferFrames(ev, 8192);
@@ -296,6 +334,7 @@ public final class KaraokeHarness {
         KaraokeBridge.enabled = false;
         KaraokeBridge.delayMs = 20L;
         Run r = new Run(5);
+        r.syncWorker = true;
         Random ev = new Random(55);
         long total = 0;
         int onFrame = -1, offFrame = -1;
@@ -317,7 +356,7 @@ public final class KaraokeHarness {
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "conservation");
         int b1 = mismatches(s, 0, onFrame, DRY, 0, "before ON");
-        int b2 = mismatches(s, onFrame + TOGGLE_XFADE, offFrame, K, 1, "while ON");
+        int b2 = mismatches(s, onFrame + WET_FADE, offFrame, K, 1, "while ON");
         int b3 = mismatches(s, offFrame + TOGGLE_XFADE, s.out.frames(), DRY, 0, "after OFF");
         // OFF crossfades wet -> dry over TOGGLE_XFADE frames: w = 1 - (i + 0.5) / TOGGLE_XFADE.
         int x = 0;
@@ -336,6 +375,7 @@ public final class KaraokeHarness {
         System.out.println("== gain change (0,1,1) -> (1,1,1) mid-stream is smoothed, then exact dry");
         resetBridge();
         Run r = new Run(6);
+        r.syncWorker = true;
         Random ev = new Random(66);
         long total = 0;
         int changeOut = -1;
@@ -351,7 +391,7 @@ public final class KaraokeHarness {
         r.eos();
         Segment s = r.segments.get(0);
         int settle = (int) (0.4 * SR) + 8192;
-        int b1 = mismatches(s, TOGGLE_XFADE, changeOut, K, 1, "before change");
+        int b1 = mismatches(s, WET_FADE, changeOut, K, 1, "before change");
         int b2 = mismatches(s, changeOut + settle, s.out.frames(), DRY, 0, "after change");
         // No step: the largest sample-to-sample jump in the change region stays near the signal's own.
         check(b1 == 0 && b2 == 0, "gain change");
@@ -362,6 +402,7 @@ public final class KaraokeHarness {
         System.out.println("== lazy Inst: backing 1 -> 0.5 at 10 s (gains (0,b,1)), I ramps in, mix settles");
         resetBridge();
         Run r = new Run(13);
+        r.syncWorker = true;
         Random ev = new Random(1313);
         long total = 0;
         int changeOut = -1;
@@ -384,7 +425,7 @@ public final class KaraokeHarness {
                 return 0.5 * (o / 2) + 0.5 * (o / 4);
             }
         };
-        int b1 = mismatches(s, TOGGLE_XFADE, changeOut, K, 1, "before change");
+        int b1 = mismatches(s, WET_FADE, changeOut, K, 1, "before change");
         int settledFrom = changeOut + LAG_MAX + HOP + 2205 + 8192;
         int b2 = mismatches(s, settledFrom, s.out.frames(), mix, 2, "after I arrives");
         // Continuity: no sample jumps beyond what the signal itself does (|O| <= 20000).
@@ -411,6 +452,7 @@ public final class KaraokeHarness {
         resetBridge();
         KaraokeBridge.failEvery = 3;
         Run r = new Run(8);
+        r.syncWorker = true;
         Random ev = new Random(88);
         long total = 0;
         while (total < 30L * SR) {
@@ -422,13 +464,13 @@ public final class KaraokeHarness {
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "conservation");
         int dryFrames = 0, kFrames = 0, other = 0;
-        for (int f = TOGGLE_XFADE; f < s.out.frames(); f++) {
+        for (int f = WET_FADE; f < s.out.frames(); f++) {
             int i = f * 2;
             boolean isDry = s.out.a[i] == s.in.a[i] && s.out.a[i + 1] == s.in.a[i + 1];
             boolean isK = Math.abs(s.out.a[i] - s.in.a[i] / 2) <= 1 && Math.abs(s.out.a[i + 1] - s.in.a[i + 1] / 2) <= 1;
             if (isK) kFrames++; else if (isDry) dryFrames++; else other++;
         }
-        check(other <= 4 * 512, "unexpected frames: " + other);
+        check(other <= 6 * WET_FADE, "unexpected frames: " + other);
         check(dryFrames > 0 && kFrames > 0, "expected both dry and wet hops");
         System.out.println("   wet " + sec(kFrames) + ", dry " + sec(dryFrames) + ", boundary frames " + other);
     }
@@ -449,7 +491,7 @@ public final class KaraokeHarness {
         r.eos();
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "conservation");
-        int bad = mismatches(s, TOGGLE_XFADE, s.out.frames(), K, 1, "short");
+        int bad = mismatches(s, WET_FADE, s.out.frames(), K, 1, "short");
         check(bad == 0, "short stream wet");
         System.out.println("   mismatches " + bad + ", NPU calls " + KaraokeBridge.calls);
     }
@@ -458,6 +500,7 @@ public final class KaraokeHarness {
         System.out.println("== long EOS tail (rem = 100000 in (90624, 107008]): wet K and 3-stem I");
         resetBridge();
         Run r = new Run(14);
+        r.syncWorker = true;
         int targetFrames = 2 * HOP + 100000;
         int fed = 0;
         while (fed < targetFrames) {
@@ -468,7 +511,7 @@ public final class KaraokeHarness {
         r.eos();
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "long tail K conservation");
-        int badK = mismatches(s, TOGGLE_XFADE, s.out.frames(), K, 1, "long tail K");
+        int badK = mismatches(s, WET_FADE, s.out.frames(), K, 1, "long tail K");
         check(badK == 0, "long tail K must remain wet");
 
         resetBridge();
@@ -476,6 +519,7 @@ public final class KaraokeHarness {
         KaraokeBridge.gBacking = 0.5f;
         KaraokeBridge.gInst = 1f;
         Run r3 = new Run(15);
+        r3.syncWorker = true;
         fed = 0;
         while (fed < targetFrames) {
             int n = Math.min(4096, targetFrames - fed);
@@ -490,7 +534,7 @@ public final class KaraokeHarness {
                 return o - 0.5 * (o / 2) + 0.5 * (o / 4);
             }
         };
-        int bad3 = mismatches(s3, 2205 + TOGGLE_XFADE, s3.out.frames(), mix, 2, "long tail 3-stem");
+        int bad3 = mismatches(s3, 2205 + WET_FADE, s3.out.frames(), mix, 2, "long tail 3-stem");
         check(bad3 == 0, "long tail 3-stem must remain wet");
         System.out.println("   long tail mismatches K=" + badK + ", 3-stem=" + bad3);
     }
@@ -520,6 +564,20 @@ public final class KaraokeHarness {
         Thread.sleep(2600L); // let the abandoned in-flight call finish before the next test counts calls
     }
 
+    static int envelopeViolations(Segment s, int fromFrame, int toFrame) {
+        int violations = 0;
+        for (int f = Math.max(0, fromFrame); f < Math.min(toFrame, s.out.frames()); f++) {
+            for (int c = 0; c < 2; c++) {
+                int i = f * 2 + c;
+                double d = s.in.a[i];
+                double k = s.in.a[i] / 2;
+                double lo = Math.min(d, k) - 2, hi = Math.max(d, k) + 2;
+                if (s.out.a[i] < lo || s.out.a[i] > hi) violations++;
+            }
+        }
+        return violations;
+    }
+
     static void testPaced(double speed, long scaledDelayMs, int seconds) throws Exception {
         long delay = Math.max(1L, Math.round(scaledDelayMs / speed));
         System.out.println("== real-time paced x" + speed + ", NPU " + scaledDelayMs + " ms (sleep "
@@ -527,22 +585,19 @@ public final class KaraokeHarness {
         resetBridge();
         KaraokeBridge.delayMs = delay;
         Run r = new Run(12);
+        r.measure = true; // measure ALL calls including priming and hop 0
         Random ev = new Random(1212);
         long total = 0;
         long start = System.nanoTime();
         long firstOutAt = -1;
-        int primedCalls = 0;
         while (total < (long) seconds * SR) {
             int n = 2048 + ev.nextInt(4096);
             r.feed(n);
             total += n;
             if (firstOutAt < 0 && r.seg.out.frames() > 0) {
                 firstOutAt = total;
+                start = System.nanoTime();
             }
-            if (firstOutAt >= 0 && total > firstOutAt + 2L * HOP && !r.measure) {
-                r.measure = true;
-            }
-            if (r.measure) primedCalls++;
             // Pace on output: playback consumes output in real time (scaled).
             long due = start + (long) (r.seg.out.frames() / (double) SR / speed * 1e9);
             long now = System.nanoTime();
@@ -555,20 +610,109 @@ public final class KaraokeHarness {
         r.eos();
         Segment s = r.segments.get(0);
         check(s.out.frames() == s.in.frames(), "conservation");
-        int bad = mismatches(s, TOGGLE_XFADE, s.out.frames(), K, 1, "paced K");
-        check(bad == 0, "paced output must be wet everywhere");
+        // With 1.5 s NPU per hop and back-to-back startup queue, playback catches up by hop 3-4 without blocking.
+        int settleFrom = (scaledDelayMs > 1000L ? 4 : 1) * HOP + WET_FADE;
+        int envBad = envelopeViolations(s, 0, settleFrom);
+        check(envBad == 0, "paced startup envelope violations: " + envBad);
+        int bad = mismatches(s, settleFrom, s.out.frames(), K, 1, "paced K");
+        check(bad == 0, "paced output must be wet after startup settles");
         List<Long> d = new ArrayList<Long>(r.callNanos);
         java.util.Collections.sort(d);
         long p50 = d.get(d.size() / 2), p99 = d.get((int) (d.size() * 0.99)), max = d.get(d.size() - 1);
         int regular = KaraokeBridge.calls - KaraokeBridge.tailCalls;
         double audioSec = total / (double) SR;
-        System.out.println(String.format("   steady queueInput calls %d: p50 %.3f ms, p99 %.3f ms, max %.3f ms"
-                        + " (NPU sleep %d ms)", primedCalls, p50 / 1e6, p99 / 1e6, max / 1e6, delay));
+        System.out.println(String.format("   all queueInput calls %d: p50 %.3f ms, p99 %.3f ms, max %.3f ms"
+                        + " (NPU sleep %d ms)", d.size(), p50 / 1e6, p99 / 1e6, max / 1e6, delay));
         System.out.println(String.format("   NPU calls: %d regular + %d tail for %.1f s audio = %.3f/s"
                         + " (1/2.04 = %.3f); old scheme would be %.3f/s",
                 regular, KaraokeBridge.tailCalls, audioSec, regular / audioSec, SR / (double) HOP,
                 SR / 24576.0));
-        check(max < delay * 1e6 * 0.5, "steady-state queueInput blocked for " + max / 1e6 + " ms");
+        check(max < 15_000_000L, "queueInput blocked for " + max / 1e6 + " ms");
+    }
+
+    static void testZeroBlockColdStart() throws Exception {
+        System.out.println("== zero-block cold start (2000 ms load @ 10x = 200 ms, steady 300 ms): dry first, smooth wet");
+        resetBridge();
+        KaraokeBridge.firstHopDelayMs = 200L;
+        KaraokeBridge.delayMs = 30L;
+        Run r = new Run(16);
+        r.measure = true;
+        Random ev = new Random(1616);
+        long total = 0;
+        long start = System.nanoTime();
+        long firstOutAt = -1;
+        while (total < 30L * SR) {
+            int n = 2048 + ev.nextInt(4096);
+            r.feed(n);
+            total += n;
+            if (firstOutAt < 0 && r.seg.out.frames() > 0) {
+                firstOutAt = total;
+                start = System.nanoTime();
+            }
+            long due = start + (long) (r.seg.out.frames() / (double) SR / 10.0 * 1e9);
+            long now = System.nanoTime();
+            if (firstOutAt >= 0 && due > now) {
+                Thread.sleep((due - now) / 1000000L, (int) ((due - now) % 1000000L));
+            }
+        }
+        r.eos();
+        Segment s = r.segments.get(0);
+        check(s.out.frames() == s.in.frames(), "cold start conservation");
+        double maxQueueMs = r.maxCallNanos / 1e6;
+        check(maxQueueMs < 15.0, "cold start blocked queueInput for " + maxQueueMs + " ms");
+        int dryStartBad = mismatches(s, 0, Math.min(HOP / 2, s.out.frames()), DRY, 0, "cold start dry head");
+        check(dryStartBad == 0, "cold start must play exact dry while hop 0 loads");
+        int envBad = envelopeViolations(s, 0, 2 * HOP);
+        check(envBad == 0, "cold start envelope violations: " + envBad);
+        int wetSettledBad = mismatches(s, 2 * HOP + WET_FADE, s.out.frames(), K, 1, "cold start settled K");
+        check(wetSettledBad == 0, "cold start must settle to exact K");
+        System.out.println(String.format("   max queueInput %.3f ms, dryHeadBad=%d, envBad=%d, wetSettledBad=%d",
+                maxQueueMs, dryStartBad, envBad, wetSettledBad));
+    }
+
+    static void testZeroBlockMidStreamStall() throws Exception {
+        System.out.println("== zero-block mid-stream stall (3500 ms @ 10x = 350 ms on call 5): smooth wet->dry->wet");
+        resetBridge();
+        KaraokeBridge.delayMs = 30L;
+        KaraokeBridge.stallOnCall = 5;
+        KaraokeBridge.stallDelayMs = 350L;
+        Run r = new Run(17);
+        r.measure = true;
+        Random ev = new Random(1717);
+        long total = 0;
+        long start = System.nanoTime();
+        long firstOutAt = -1;
+        while (total < 40L * SR) {
+            int n = 2048 + ev.nextInt(4096);
+            r.feed(n);
+            total += n;
+            if (firstOutAt < 0 && r.seg.out.frames() > 0) {
+                firstOutAt = total;
+                start = System.nanoTime();
+            }
+            long due = start + (long) (r.seg.out.frames() / (double) SR / 10.0 * 1e9);
+            long now = System.nanoTime();
+            if (firstOutAt >= 0 && due > now) {
+                Thread.sleep((due - now) / 1000000L, (int) ((due - now) % 1000000L));
+            }
+        }
+        r.eos();
+        Segment s = r.segments.get(0);
+        check(s.out.frames() == s.in.frames(), "mid-stream stall conservation");
+        double maxQueueMs = r.maxCallNanos / 1e6;
+        check(maxQueueMs < 15.0, "mid-stream stall blocked queueInput for " + maxQueueMs + " ms");
+        int envBad = envelopeViolations(s, 0, s.out.frames());
+        check(envBad == 0, "mid-stream stall envelope violations: " + envBad);
+        int dryDuringStall = 0;
+        for (int f = 3 * HOP; f < Math.min(s.out.frames(), 12 * HOP); f++) {
+            int i = f * 2;
+            if (s.out.a[i] == s.in.a[i] && s.out.a[i + 1] == s.in.a[i + 1]) dryDuringStall++;
+        }
+        check(dryDuringStall > 0, "mid-stream stall should gracefully play dry during stall");
+        int recoveredBad = mismatches(s, s.out.frames() - 3 * HOP, s.out.frames(), K, 1, "stall recovery K");
+        check(recoveredBad == 0, "output must recover to exact K after stall");
+        System.out.println(String.format("   max queueInput %.3f ms, dryFrames=%d, envBad=%d, recoveredBad=%d",
+                maxQueueMs, dryDuringStall, envBad, recoveredBad));
     }
 
     public static void main(String[] args) throws Exception {
@@ -587,6 +731,8 @@ public final class KaraokeHarness {
         testSlowEos();
         testPaced(10.0, 300L, 120);
         testPaced(4.0, 1500L, 60);
+        testZeroBlockColdStart();
+        testZeroBlockMidStreamStall();
         System.out.println();
         System.out.println(failures == 0 ? "ALL PASSED" : (failures + " FAILURE(S)"));
         System.out.println("total " + (System.currentTimeMillis() - t0) + " ms");

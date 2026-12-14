@@ -14,12 +14,16 @@ public final class KaraokeBridge {
     public static volatile boolean enabled = true;
     public static volatile float gLead = 0f, gBacking = 1f, gInst = 1f;
     public static volatile long delayMs = 0L;
+    public static volatile long firstHopDelayMs = 0L;
+    public static volatile int stallOnCall = 0;
+    public static volatile long stallDelayMs = 0L;
     /** Every n-th call fails (returns 0) when > 0. */
     public static volatile int failEvery = 0;
     /** Relay without the Inst model (old Manager): never returns I. */
     public static volatile boolean legacyRelay = false;
 
     public static volatile int calls = 0;
+    public static volatile int completedCalls = 0;
     public static volatile int instCalls = 0;
     public static volatile int tailCalls = 0;
     public static volatile long busyNanos = 0L;
@@ -28,6 +32,7 @@ public final class KaraokeBridge {
 
     public static void resetStats() {
         calls = 0;
+        completedCalls = 0;
         instCalls = 0;
         tailCalls = 0;
         busyNanos = 0L;
@@ -57,17 +62,26 @@ public final class KaraokeBridge {
         if (outFrames != 90112 + 512) {
             tailCalls++;
         }
-        if (delayMs > 0) {
+        long d = delayMs;
+        if (n == 1 && firstHopDelayMs > 0) {
+            d = firstHopDelayMs;
+        }
+        if (stallOnCall > 0 && n == stallOnCall && stallDelayMs > 0) {
+            d = stallDelayMs;
+        }
+        if (d > 0) {
             try {
-                Thread.sleep(delayMs);
+                Thread.sleep(d);
             } catch (InterruptedException ignored) {
             }
         }
         if (windowBytes != 261120 * 4 || outStartFrame < 0 || (outStartFrame + outFrames) * 4 > windowBytes) {
+            completedCalls++;
             throw new IllegalStateException("bad request start=" + outStartFrame + " frames=" + outFrames);
         }
         if (failEvery > 0 && n % failEvery == 0) {
             busyNanos += System.nanoTime() - t0;
+            completedCalls++;
             return 0;
         }
         if (kOut == null || kOut.length < outFrames * 4) {
@@ -89,6 +103,7 @@ public final class KaraokeBridge {
             }
         }
         busyNanos += System.nanoTime() - t0;
+        completedCalls++;
         return STEMS_K | (doI ? STEMS_I : 0);
     }
 }

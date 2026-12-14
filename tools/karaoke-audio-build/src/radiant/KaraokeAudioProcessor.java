@@ -56,16 +56,16 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private static final int RING_FRAMES = 393216;
     private static final int RING_BYTES = RING_FRAMES * 4;
     private static final int TOGGLE_XFADE_FRAMES = 1323;
-    /** Hops queued or running on the worker before dispatch applies backpressure. */
-    private static final int MAX_IN_FLIGHT = 2;
-    private static final long WAIT_READY_TIMEOUT_MS = 1800L;
+    /** Hops queued or running on the worker before dispatch skips a hop. */
+    private static final int MAX_IN_FLIGHT = 3;
     /** Total time end of stream may wait for in-flight hops plus the tail separation. */
     private static final long EOS_WAIT_MS = 1500L;
     private static final float GAIN_SMOOTH_SEC = 0.03f;
     private static final float INST_RAMP_SEC = 0.05f;
+    private static final float WET_RAMP_SEC = 0.05f;
     private static final float GAIN_SNAP = 1e-4f;
-    private static final int POOL_MAX_WINDOWS = 3;
-    private static final int POOL_MAX_STEMS = 6;
+    private static final int POOL_MAX_WINDOWS = 4;
+    private static final int POOL_MAX_STEMS = 8;
 
     /**
      * One hop moving through pending -> worker -> ready -> playing. It owns its pooled arrays until
@@ -163,8 +163,9 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
 
     private boolean primed = false;
     private boolean wasEnabled = false;
-    private int fadeInFramesDone = TOGGLE_XFADE_FRAMES;
     private Hop activeOut = null;
+    /** Previous completed hop kept only across its XFADE tail so a late next hop fades wet->dry smoothly. */
+    private Hop fadeOutHop = null;
 
     // Mixer state (playback thread only).
     private boolean gainsInit = false;
@@ -173,8 +174,11 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private float smInst = 1f;
     /** 0..1 availability of the Inst stem; ramps in when hops with I follow hops without. */
     private float instAvail = 0f;
+    /** 0..1 dry->wet mix; 0 = dry, ramps smoothly to 1 when wet stems are ready. */
+    private float wetMix = 0f;
     private float gainCoef = 1f;
     private float instStep = 1f;
+    private float wetStep = 1f;
     private int coefRate = -1;
 
     public KaraokeAudioProcessor() {
@@ -224,8 +228,14 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
 
             int mask;
             try {
+                boolean wantInst = task.needInst || KaraokeBridge.needsInstPass();
+                if (wantInst && task.inst == null) {
+                    task.inst = task.sliceFrames <= DISPATCH_SLICE_FRAMES
+                            ? stemPool.acquire()
+                            : new byte[task.sliceFrames * 4];
+                }
                 mask = KaraokeBridge.separateStems(task.window, WINDOW_BYTES, task.outStartInWindow,
-                        task.sliceFrames, task.needInst, task.k, task.inst);
+                        task.sliceFrames, wantInst, task.k, task.inst);
             } catch (Throwable t) {
                 // Never let the worker die with busyHop set: this hop just plays dry.
                 Log.w(TAG, "separateStems threw: " + t);
@@ -380,7 +390,6 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             wasEnabled = true;
             clearQueuesLocked();
             nextDispatchStartFrame = totalFramesOut;
-            fadeInFramesDone = 0;
             gainsInit = false;
         }
 
@@ -403,8 +412,8 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
 
         if (!primed) {
             // Start output only once hop k+1 is already on its way, so later hops are computed
-            // while the previous one plays. Decoded input arrives fast, so priming only waits for
-            // the decoder plus hop 0's inference (bounded by WAIT_READY_TIMEOUT_MS in emitFrames).
+            // while the previous one plays. Playback never blocks: if a hop is not back yet, it
+            // plays dry and fades in smoothly once ready.
             if (nextDispatchStartFrame - totalFramesOut < (long) PRIME_HOPS * HOP_FRAMES) {
                 return;
             }
@@ -414,7 +423,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         if (pcm16Bytes > 0) {
             int frames = pcm16Bytes / 4;
             ByteBuffer out = replaceOutputBuffer(pcm16Bytes);
-            emitFrames(out, frames, System.currentTimeMillis() + WAIT_READY_TIMEOUT_MS, true);
+            emitFrames(out, frames, 0L, true);
             out.flip();
         }
     }
@@ -423,7 +432,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private void dispatchHop() {
         long start = nextDispatchStartFrame;
         nextDispatchStartFrame += HOP_FRAMES;
-        if (!waitForDispatchSlot()) {
+        if (!hasDispatchSlot(start)) {
             return; // worker far behind: this hop plays dry
         }
         byte[] window = windowPool.acquire();
@@ -456,24 +465,13 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         enqueueHop(hop);
     }
 
-    private boolean waitForDispatchSlot() {
-        int myGen = generation;
-        long deadline = System.currentTimeMillis() + WAIT_READY_TIMEOUT_MS;
+    private boolean hasDispatchSlot(long startFrame) {
         synchronized (queueLock) {
-            while (pendingQueue.size() + (busyHop != null ? 1 : 0) >= MAX_IN_FLIGHT
-                    && generation == myGen && KaraokeBridge.isEnabled()) {
-                long left = deadline - System.currentTimeMillis();
-                if (left <= 0L) {
-                    Log.w(TAG, "NPU worker behind; hop at frame " + nextDispatchStartFrame + " plays dry");
-                    return false;
-                }
-                try {
-                    queueLock.wait(Math.min(20L, left));
-                } catch (InterruptedException ignored) {
-                    return false;
-                }
+            if (pendingQueue.size() + (busyHop != null ? 1 : 0) >= MAX_IN_FLIGHT) {
+                Log.w(TAG, "NPU worker behind; hop at frame " + startFrame + " plays dry");
+                return false;
             }
-            return generation == myGen && KaraokeBridge.isEnabled();
+            return KaraokeBridge.isEnabled();
         }
     }
 
@@ -514,13 +512,24 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
                 if (chunk.k == null) {
                     emitDry(out, p, n);
                 } else {
+                    if (fadeOutHop != null) {
+                        releaseHop(fadeOutHop);
+                        fadeOutHop = null;
+                    }
                     emitMixed(out, p, chunk, off, n);
                 }
                 if (off + n >= chunk.frames) {
                     if (activeOut == chunk) {
                         activeOut = null;
                     }
-                    releaseHop(chunk);
+                    if (chunk.k != null && chunk.sliceFrames > chunk.frames && wetMix > 0f) {
+                        if (fadeOutHop != null) {
+                            releaseHop(fadeOutHop);
+                        }
+                        fadeOutHop = chunk;
+                    } else {
+                        releaseHop(chunk);
+                    }
                 }
             }
             totalFramesOut += n;
@@ -575,6 +584,11 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
                     dryUntil = nextWet;
                     return null;
                 }
+                if (deadlineMs <= 0L) {
+                    // Never stall playback while the worker separates: play dry and pick up wet as soon as ready.
+                    dryUntil = Math.min(covering.endFrame(), nextWet);
+                    return null;
+                }
                 long now = System.currentTimeMillis();
                 if (p < noWaitBeforeFrame || now >= deadlineMs || generation != myGen
                         || !KaraokeBridge.isEnabled()) {
@@ -595,11 +609,53 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         }
     }
 
-    private void emitDry(ByteBuffer out, long startFrame, int frames) {
+    private void emitPureDry(ByteBuffer out, long startFrame, int frames) {
         int bytes = frames * 4;
         ensureMixScratchCapacity(bytes);
         readHistoryWindow(startFrame, frames, mixSliceScratch, 0);
         out.put(mixSliceScratch, 0, bytes);
+    }
+
+    private void emitDry(ByteBuffer out, long startFrame, int frames) {
+        if (fadeOutHop != null && fadeOutHop.k != null && wetMix > 0f) {
+            long tailStart = fadeOutHop.endFrame();
+            long tailEnd = fadeOutHop.startFrame + fadeOutHop.sliceFrames;
+            if (startFrame >= tailStart && startFrame < tailEnd) {
+                int tailAvail = (int) Math.min((long) frames, tailEnd - startFrame);
+                int tailOff = (int) (startFrame - fadeOutHop.startFrame);
+                float tailStep = 1f / Math.max(1, (int) (tailEnd - tailStart));
+                int tailBytes = tailAvail * 4;
+                ensureMixScratchCapacity(tailBytes);
+                readHistoryWindow(startFrame, tailAvail, mixSliceScratch, 0);
+                float coef = gainCoef;
+                for (int f = 0; f < tailAvail; f++) {
+                    smLead = smooth(smLead, tgtLead, coef);
+                    smBacking = smooth(smBacking, tgtBacking, coef);
+                    smInst = smooth(smInst, tgtInst, coef);
+                    wetMix = Math.max(0f, wetMix - tailStep);
+                    int idx = f * 4;
+                    for (int ch = 0; ch < 4; ch += 2) {
+                        int dry = sampleAt(mixSliceScratch, idx + ch);
+                        putSample(mixSliceScratch, idx + ch,
+                                wetSampleAt(fadeOutHop, tailOff + f, ch, dry, wetMix));
+                    }
+                }
+                out.put(mixSliceScratch, 0, tailBytes);
+                if (startFrame + tailAvail >= tailEnd || wetMix <= 0f) {
+                    wetMix = 0f;
+                    releaseHop(fadeOutHop);
+                    fadeOutHop = null;
+                }
+                if (tailAvail < frames) {
+                    emitPureDry(out, startFrame + tailAvail, frames - tailAvail);
+                }
+                return;
+            }
+            releaseHop(fadeOutHop);
+            fadeOutHop = null;
+        }
+        wetMix = 0f;
+        emitPureDry(out, startFrame, frames);
     }
 
     private void refreshGainTargets() {
@@ -608,6 +664,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             coefRate = sr;
             gainCoef = (float) (1.0 - Math.exp(-1.0 / (GAIN_SMOOTH_SEC * sr)));
             instStep = 1f / Math.max(1f, INST_RAMP_SEC * sr);
+            wetStep = 1f / Math.max(1f, WET_RAMP_SEC * sr);
         }
         tgtLead = clamp01(KaraokeBridge.getEffectiveGain(KaraokeBridge.STEM_LEAD));
         tgtBacking = clamp01(KaraokeBridge.getEffectiveGain(KaraokeBridge.STEM_BACKING));
@@ -645,12 +702,12 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         int kOff = off * 4;
         boolean hasI = inst != null;
 
-        if (fadeInFramesDone >= TOGGLE_XFADE_FRAMES && gainsSettled()
+        if (wetMix >= 1f && gainsSettled()
                 && (!hasI || instAvail >= 1f || smBacking == smInst)) {
             if (!hasI) instAvail = 0f;
             float gL = smLead, gB = smBacking, gI = smInst;
             if (gL == 1f && gB == 1f && gI == 1f) {
-                emitDry(out, p, frames);
+                emitPureDry(out, p, frames);
                 return;
             }
             if (gL == 0f && gB == 1f && gI == 1f) {
@@ -676,14 +733,12 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             } else {
                 instAvail = 0f;
             }
-            float gL = smLead, gB = smBacking, gI = smInst;
-            if (fadeInFramesDone < TOGGLE_XFADE_FRAMES) {
-                float ramp = (fadeInFramesDone + 0.5f) / (float) TOGGLE_XFADE_FRAMES;
-                fadeInFramesDone++;
-                gL = 1f + ramp * (gL - 1f);
-                gB = 1f + ramp * (gB - 1f);
-                gI = 1f + ramp * (gI - 1f);
+            if (wetMix < 1f) {
+                wetMix = Math.min(1f, wetMix + wetStep);
             }
+            float gL = 1f + wetMix * (smLead - 1f);
+            float gB = 1f + wetMix * (smBacking - 1f);
+            float gI = 1f + wetMix * (smInst - 1f);
             int i = f * 4;
             int ki = kOff + i;
             float cO = gL;
@@ -710,27 +765,24 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         return next;
     }
 
-    /** Current wet mix for one frame without advancing the smoothers (toggle-off crossfade). */
-    private int wetSampleAt(Hop chunk, int frameInChunk, int ch, int dry) {
+    /** Current wet mix for one frame without advancing the smoothers (tail / toggle-off crossfade). */
+    private int wetSampleAt(Hop chunk, int frameInChunk, int ch, int dry, float wet) {
         int idx = frameInChunk * 4 + ch;
         float kv = sampleAt(chunk.k, idx);
         float iv = kv;
         if (chunk.inst != null) {
             iv = kv + instAvail * (sampleAt(chunk.inst, idx) - kv);
         }
-        float gL = smLead, gB = smBacking, gI = smInst;
-        if (fadeInFramesDone < TOGGLE_XFADE_FRAMES) {
-            float ramp = (fadeInFramesDone + 0.5f) / (float) TOGGLE_XFADE_FRAMES;
-            gL = 1f + ramp * (gL - 1f);
-            gB = 1f + ramp * (gB - 1f);
-            gI = 1f + ramp * (gI - 1f);
-        }
+        float gL = 1f + wet * (smLead - 1f);
+        float gB = 1f + wet * (smBacking - 1f);
+        float gI = 1f + wet * (smInst - 1f);
         return Math.round(gL * dry + (gB - gL) * kv + (gI - gB) * iv);
     }
 
     private void drainWetToDryOnDisable(int newPcm16Bytes) {
         // Take the hop that covers the first backlog frame (if any) before the queues are cleared.
         long p = totalFramesOut;
+        float startWet = wetMix;
         Hop cur = null;
         if (activeOut != null && activeOut.k != null && p >= activeOut.startFrame && p < activeOut.endFrame()) {
             cur = activeOut;
@@ -770,21 +822,20 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             totalFramesIn += newFrames;
         }
 
-        if (cur != null) {
+        if (cur != null && startWet > 0f) {
             int off = (int) (p - cur.startFrame);
             int availWetFrames = (int) Math.min((long) TOGGLE_XFADE_FRAMES,
                     Math.min((long) (cur.frames - off), outFrames));
             for (int i = 0; i < availWetFrames; i++) {
-                float wetWeight = 1f - ((i + 0.5f) / (float) availWetFrames);
+                float w = startWet * (1f - ((i + 0.5f) / (float) availWetFrames));
                 int idx = i * 4;
                 for (int ch = 0; ch < 4; ch += 2) {
                     int dry = sampleAt(drainScratch, idx + ch);
-                    int wet = wetSampleAt(cur, off + i, ch, dry);
-                    putSample(drainScratch, idx + ch, Math.round(wet * wetWeight + dry * (1f - wetWeight)));
+                    putSample(drainScratch, idx + ch, wetSampleAt(cur, off + i, ch, dry, w));
                 }
             }
-            releaseHop(cur);
         }
+        releaseHop(cur);
 
         totalFramesOut = totalFramesIn;
         ByteBuffer out = replaceOutputBuffer(totalOutBytes);
@@ -814,7 +865,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             dispatchTail();
             emitFrames(out, (int) remFrames, deadline, true);
         } else {
-            emitDry(out, totalFramesOut, (int) remFrames);
+            emitPureDry(out, totalFramesOut, (int) remFrames);
             totalFramesOut = totalFramesIn;
         }
         out.flip();
@@ -826,7 +877,6 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         totalFramesIn = 0L;
         totalFramesOut = 0L;
         nextDispatchStartFrame = 0L;
-        fadeInFramesDone = TOGGLE_XFADE_FRAMES;
     }
 
     @Override
@@ -844,9 +894,13 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         primed = false;
         noWaitBeforeFrame = Long.MIN_VALUE;
         instAvail = 0f;
+        wetMix = 0f;
         Hop a = activeOut;
         activeOut = null;
         releaseHop(a);
+        Hop f = fadeOutHop;
+        fadeOutHop = null;
+        releaseHop(f);
         synchronized (queueLock) {
             generation++;
             for (Hop h : pendingQueue) releaseHop(h);
