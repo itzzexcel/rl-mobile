@@ -81,8 +81,9 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         final int sliceFrames;
         final int outStartInWindow;
         final boolean needInst;
+        boolean isCascadeB;
         byte[] window;
-        /** K slice (sliceFrames), null when separation failed: the hop then plays dry. */
+        /** K (or B when isCascadeB) slice, null when separation failed: the hop then plays dry. */
         byte[] k;
         /** I slice, null when the Inst pass did not run for this hop. */
         byte[] inst;
@@ -149,6 +150,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private long workerPrevEnd = -1L;
     private int workerPrevGen = -1;
     private boolean workerPrevHasI = false;
+    private boolean workerPrevIsB = false;
 
     private byte[] dryHistory = null;
     private long totalFramesIn = 0L;
@@ -259,15 +261,19 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
 
     /** Worker thread: crossfades hop boundaries and keeps the next boundary's tail. */
     private void finishSeparatedHop(Hop task, int mask) {
-        if ((mask & KaraokeBridge.STEMS_K) == 0) {
+        boolean hasK = (mask & KaraokeBridge.STEMS_K) != 0;
+        boolean hasI = (mask & KaraokeBridge.STEMS_I) != 0 && task.inst != null;
+        boolean hasB = (mask & KaraokeBridge.STEMS_B) != 0 && hasI;
+        if (!hasK && !hasB) {
             stemPool.release(task.k);
             stemPool.release(task.inst);
             task.k = null;
             task.inst = null;
+            task.isCascadeB = false;
             workerPrevGen = -1;
             return;
         }
-        boolean hasI = (mask & KaraokeBridge.STEMS_I) != 0 && task.inst != null;
+        task.isCascadeB = hasB;
         if (!hasI && task.inst != null) {
             stemPool.release(task.inst);
             task.inst = null;
@@ -275,7 +281,9 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         boolean contiguous = workerPrevGen == task.generation && workerPrevEnd == task.startFrame;
         int xf = Math.min(XFADE_FRAMES, task.frames);
         if (contiguous) {
-            crossfadeInPlace(workerPrevTailK, task.k, xf);
+            if (workerPrevIsB == hasB) {
+                crossfadeInPlace(workerPrevTailK, task.k, xf);
+            }
             if (hasI && workerPrevHasI) {
                 crossfadeInPlace(workerPrevTailI, task.inst, xf);
             }
@@ -288,6 +296,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             workerPrevGen = task.generation;
             workerPrevEnd = task.endFrame();
             workerPrevHasI = hasI;
+            workerPrevIsB = hasB;
         } else {
             workerPrevGen = -1;
         }
@@ -691,8 +700,10 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     }
 
     /**
-     * out = gL*(O-K) + gB*(K-Ieff) + gI*Ieff with Ieff = K + a*(I-K), i.e.
-     * gL*O + (gB-gL)*K + (gI-gB)*Ieff. During the toggle-on fade each gain moves from 1 (dry).
+     * Cascade (isCascadeB && hasI): k holds B = KARA_2(O - I), inst holds I.
+     *   out = gL*O + (gI-gL)*I + ((gB-gL) + (1-a)*(gI-gB))*B
+     * Legacy: k holds K, inst holds I (optional).
+     *   out = gL*O + (gB-gL)*K + (gI-gB)*(K + a*(I-K))
      */
     private void emitMixed(ByteBuffer out, long p, Hop chunk, int off, int frames) {
         int bytes = frames * 4;
@@ -701,6 +712,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         byte[] inst = chunk.inst;
         int kOff = off * 4;
         boolean hasI = inst != null;
+        boolean cascade = chunk.isCascadeB && hasI;
 
         if (wetMix >= 1f && gainsSettled()
                 && (!hasI || instAvail >= 1f || smBacking == smInst)) {
@@ -710,7 +722,11 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
                 emitPureDry(out, p, frames);
                 return;
             }
-            if (gL == 0f && gB == 1f && gI == 1f) {
+            if (!cascade && gL == 0f && gB == 1f && gI == 1f) {
+                out.put(k, kOff, bytes);
+                return;
+            }
+            if (cascade && instAvail >= 1f && gL == 0f && gB == 1f && gI == 0f) {
                 out.put(k, kOff, bytes);
                 return;
             }
@@ -741,17 +757,28 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             float gI = 1f + wetMix * (smInst - 1f);
             int i = f * 4;
             int ki = kOff + i;
-            float cO = gL;
-            float cK = gB - gL;
-            float cI = gI - gB;
-            for (int ch = 0; ch < 4; ch += 2) {
-                float o = sampleAt(mixSliceScratch, i + ch);
-                float kv = sampleAt(k, ki + ch);
-                float iv = kv;
-                if (hasI) {
-                    iv = kv + instAvail * (sampleAt(inst, ki + ch) - kv);
+            if (cascade) {
+                float cI = gI - gL;
+                float cB = (gB - gL) + (1f - instAvail) * (gI - gB);
+                for (int ch = 0; ch < 4; ch += 2) {
+                    float o = sampleAt(mixSliceScratch, i + ch);
+                    float bv = sampleAt(k, ki + ch);
+                    float iv = sampleAt(inst, ki + ch);
+                    putSample(mixSliceScratch, i + ch, Math.round(gL * o + cI * iv + cB * bv));
                 }
-                putSample(mixSliceScratch, i + ch, Math.round(cO * o + cK * kv + cI * iv));
+            } else {
+                float cO = gL;
+                float cK = gB - gL;
+                float cI = gI - gB;
+                for (int ch = 0; ch < 4; ch += 2) {
+                    float o = sampleAt(mixSliceScratch, i + ch);
+                    float kv = sampleAt(k, ki + ch);
+                    float iv = kv;
+                    if (hasI) {
+                        iv = kv + instAvail * (sampleAt(inst, ki + ch) - kv);
+                    }
+                    putSample(mixSliceScratch, i + ch, Math.round(cO * o + cK * kv + cI * iv));
+                }
             }
         }
         out.put(mixSliceScratch, 0, bytes);
@@ -768,14 +795,21 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     /** Current wet mix for one frame without advancing the smoothers (tail / toggle-off crossfade). */
     private int wetSampleAt(Hop chunk, int frameInChunk, int ch, int dry, float wet) {
         int idx = frameInChunk * 4 + ch;
+        float gL = 1f + wet * (smLead - 1f);
+        float gB = 1f + wet * (smBacking - 1f);
+        float gI = 1f + wet * (smInst - 1f);
+        if (chunk.isCascadeB && chunk.inst != null) {
+            float bv = sampleAt(chunk.k, idx);
+            float iv = sampleAt(chunk.inst, idx);
+            float cI = gI - gL;
+            float cB = (gB - gL) + (1f - instAvail) * (gI - gB);
+            return Math.round(gL * dry + cI * iv + cB * bv);
+        }
         float kv = sampleAt(chunk.k, idx);
         float iv = kv;
         if (chunk.inst != null) {
             iv = kv + instAvail * (sampleAt(chunk.inst, idx) - kv);
         }
-        float gL = 1f + wet * (smLead - 1f);
-        float gB = 1f + wet * (smBacking - 1f);
-        float gI = 1f + wet * (smInst - 1f);
         return Math.round(gL * dry + (gB - gL) * kv + (gI - gB) * iv);
     }
 

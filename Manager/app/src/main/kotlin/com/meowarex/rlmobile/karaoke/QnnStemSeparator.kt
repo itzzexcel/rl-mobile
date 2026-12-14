@@ -64,7 +64,7 @@ class QnnStemSeparator : Closeable {
          * rebuild. Values measured on SM8735, see [KaraokeRelayEngine].
          */
         const val PERF_LEGACY = "sustained_high_performance" // 557 ms hops (old TIDAL patches): unchanged speed
-        const val PERF_RELAXED = "low_power_saver" // 2.04 s hops: lowest vote that keeps K+I+denoise well inside the hop
+        const val PERF_RELAXED = "burst" // race-to-idle (~200-300 ms K hop); postRun drops HTP to PERF_IDLE
         const val PERF_THROTTLED = "extreme_power_saver" // thermal status MODERATE or worse
         const val PERF_IDLE = "low_power_saver" // vote left between runs so the HTP clocks drop while waiting
         /** Session-level default, only used by a run without run options. */

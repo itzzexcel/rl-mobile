@@ -155,6 +155,7 @@ public final class KaraokeHarness {
         KaraokeBridge.stallDelayMs = 0L;
         KaraokeBridge.failEvery = 0;
         KaraokeBridge.legacyRelay = false;
+        KaraokeBridge.cascadeMode = true;
         KaraokeBridge.resetStats();
     }
 
@@ -305,6 +306,74 @@ public final class KaraokeHarness {
                 + KaraokeBridge.instCalls + "/" + KaraokeBridge.calls + ")");
         System.out.println("   NPU calls " + KaraokeBridge.calls + ", with I " + KaraokeBridge.instCalls
                 + ", mismatches " + bad);
+
+        System.out.println("== 3-stem cascade solo backing (0, 1, 0) -> B = K - I");
+        resetBridge();
+        KaraokeBridge.gLead = 0f;
+        KaraokeBridge.gBacking = 1f;
+        KaraokeBridge.gInst = 0f;
+        r = new Run(30);
+        r.syncWorker = true;
+        total = 0;
+        while (total < 12L * SR) {
+            int n = randomBufferFrames(ev, 8192);
+            r.feed(n);
+            total += n;
+        }
+        r.eos();
+        s = r.segments.get(0);
+        check(s.out.frames() == s.in.frames(), "solo backing conservation");
+        Expect soloBack = new Expect() {
+            public double value(int o) {
+                return (o / 2) - (o / 4);
+            }
+        };
+        bad = mismatches(s, 2205 + WET_FADE, s.out.frames(), soloBack, 2, "solo-backing");
+        check(bad == 0, "solo backing mix");
+
+        System.out.println("== 3-stem cascade solo lead (1, 0, 0) -> O - I - B");
+        resetBridge();
+        KaraokeBridge.gLead = 1f;
+        KaraokeBridge.gBacking = 0f;
+        KaraokeBridge.gInst = 0f;
+        r = new Run(31);
+        r.syncWorker = true;
+        total = 0;
+        while (total < 12L * SR) {
+            int n = randomBufferFrames(ev, 8192);
+            r.feed(n);
+            total += n;
+        }
+        r.eos();
+        s = r.segments.get(0);
+        check(s.out.frames() == s.in.frames(), "solo lead conservation");
+        Expect soloLead = new Expect() {
+            public double value(int o) {
+                return o - (o / 2);
+            }
+        };
+        bad = mismatches(s, 2205 + WET_FADE, s.out.frames(), soloLead, 2, "solo-lead");
+        check(bad == 0, "solo lead mix");
+
+        System.out.println("== legacy v2 relay (no cascade): (1, 0.5, 1) -> O - 0.5K + 0.5I");
+        resetBridge();
+        KaraokeBridge.gLead = 1f;
+        KaraokeBridge.gBacking = 0.5f;
+        KaraokeBridge.gInst = 1f;
+        KaraokeBridge.cascadeMode = false;
+        r = new Run(32);
+        r.syncWorker = true;
+        total = 0;
+        while (total < 12L * SR) {
+            int n = randomBufferFrames(ev, 8192);
+            r.feed(n);
+            total += n;
+        }
+        r.eos();
+        s = r.segments.get(0);
+        check(s.out.frames() == s.in.frames(), "legacy v2 conservation");
+        bad = mismatches(s, 2205 + WET_FADE, s.out.frames(), mix, 2, "legacy-v2");
+        check(bad == 0, "legacy v2 mix");
 
         System.out.println("== old relay (no I): (1, 0.5, 1) degrades to gL*(O-K) + gI*K = O");
         resetBridge();

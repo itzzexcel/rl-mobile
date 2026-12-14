@@ -7,6 +7,7 @@ package radiant;
 public final class KaraokeBridge {
     public static final int STEMS_K = 1;
     public static final int STEMS_I = 2;
+    public static final int STEMS_B = 4;
     public static final int STEM_LEAD = 0;
     public static final int STEM_BACKING = 1;
     public static final int STEM_INST = 2;
@@ -21,6 +22,8 @@ public final class KaraokeBridge {
     public static volatile int failEvery = 0;
     /** Relay without the Inst model (old Manager): never returns I. */
     public static volatile boolean legacyRelay = false;
+    /** Cascade mode (true = returns STEMS_B | STEMS_I with B = K - I; false = legacy STEMS_K | STEMS_I). */
+    public static volatile boolean cascadeMode = true;
 
     public static volatile int calls = 0;
     public static volatile int completedCalls = 0;
@@ -89,21 +92,23 @@ public final class KaraokeBridge {
             return 0;
         }
         boolean doI = needInst && !legacyRelay && iOut != null && iOut.length >= outFrames * 4;
+        boolean doB = doI && cascadeMode;
         if (doI) instCalls++;
         for (int i = 0; i < outFrames * 2; i++) {
             int off = (outStartFrame * 4) + i * 2;
             int s = (window[off] & 0xFF) | (window[off + 1] << 8);
             int k = s / 2;
-            kOut[i * 2] = (byte) k;
-            kOut[i * 2 + 1] = (byte) (k >> 8);
+            int iv = s / 4;
+            int slot0 = doB ? (k - iv) : k;
+            kOut[i * 2] = (byte) slot0;
+            kOut[i * 2 + 1] = (byte) (slot0 >> 8);
             if (doI) {
-                int v = s / 4;
-                iOut[i * 2] = (byte) v;
-                iOut[i * 2 + 1] = (byte) (v >> 8);
+                iOut[i * 2] = (byte) iv;
+                iOut[i * 2 + 1] = (byte) (iv >> 8);
             }
         }
         busyNanos += System.nanoTime() - t0;
         completedCalls++;
-        return STEMS_K | (doI ? STEMS_I : 0);
+        return (doB ? STEMS_B : STEMS_K) | (doI ? STEMS_I : 0);
     }
 }

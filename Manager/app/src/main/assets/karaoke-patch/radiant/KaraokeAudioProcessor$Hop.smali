@@ -21,6 +21,8 @@
 
 .field inst:[B
 
+.field isCascadeB:Z
+
 .field k:[B
 
 .field final needInst:Z
@@ -38,37 +40,37 @@
 .method constructor <init>(IJIIIZ[B[B[B)V
     .registers 11
 
-    .line 91
+    .line 92
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
-    .line 92
+    .line 93
     iput p1, p0, Lradiant/KaraokeAudioProcessor$Hop;->generation:I
 
-    .line 93
+    .line 94
     iput-wide p2, p0, Lradiant/KaraokeAudioProcessor$Hop;->startFrame:J
 
-    .line 94
+    .line 95
     iput p4, p0, Lradiant/KaraokeAudioProcessor$Hop;->frames:I
 
-    .line 95
+    .line 96
     iput p5, p0, Lradiant/KaraokeAudioProcessor$Hop;->sliceFrames:I
 
-    .line 96
+    .line 97
     iput p6, p0, Lradiant/KaraokeAudioProcessor$Hop;->outStartInWindow:I
 
-    .line 97
+    .line 98
     iput-boolean p7, p0, Lradiant/KaraokeAudioProcessor$Hop;->needInst:Z
 
-    .line 98
+    .line 99
     iput-object p8, p0, Lradiant/KaraokeAudioProcessor$Hop;->window:[B
 
-    .line 99
+    .line 100
     iput-object p9, p0, Lradiant/KaraokeAudioProcessor$Hop;->k:[B
 
-    .line 100
+    .line 101
     iput-object p10, p0, Lradiant/KaraokeAudioProcessor$Hop;->inst:[B
 
-    .line 101
+    .line 102
     return-void
 .end method
 
@@ -77,7 +79,7 @@
 .method endFrame()J
     .registers 5
 
-    .line 104
+    .line 105
     iget-wide v0, p0, Lradiant/KaraokeAudioProcessor$Hop;->startFrame:J
 
     iget v2, p0, Lradiant/KaraokeAudioProcessor$Hop;->frames:I

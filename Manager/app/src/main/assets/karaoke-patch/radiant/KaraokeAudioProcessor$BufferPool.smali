@@ -33,23 +33,23 @@
 .method constructor <init>(II)V
     .registers 4
 
-    .line 114
+    .line 115
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
-    .line 112
+    .line 113
     new-instance v0, Ljava/util/ArrayDeque;
 
     invoke-direct {v0}, Ljava/util/ArrayDeque;-><init>()V
 
     iput-object v0, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->free:Ljava/util/ArrayDeque;
 
-    .line 115
+    .line 116
     iput p1, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->size:I
 
-    .line 116
+    .line 117
     iput p2, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->max:I
 
-    .line 117
+    .line 118
     return-void
 .end method
 
@@ -60,7 +60,7 @@
 
     monitor-enter p0
 
-    .line 120
+    .line 121
     :try_start_1
     iget-object v0, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->free:Ljava/util/ArrayDeque;
 
@@ -70,7 +70,7 @@
 
     check-cast v0, [B
 
-    .line 121
+    .line 122
     if-eqz v0, :cond_c
 
     :goto_b
@@ -90,7 +90,7 @@
 
     return-object v0
 
-    .line 119
+    .line 120
     :catchall_13
     move-exception v0
 
@@ -107,7 +107,7 @@
 
     monitor-enter p0
 
-    .line 131
+    .line 132
     :try_start_1
     iget-object v0, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->free:Ljava/util/ArrayDeque;
 
@@ -115,12 +115,12 @@
     :try_end_6
     .catchall {:try_start_1 .. :try_end_6} :catchall_8
 
-    .line 132
+    .line 133
     monitor-exit p0
 
     return-void
 
-    .line 130
+    .line 131
     :catchall_8
     move-exception v0
 
@@ -137,7 +137,7 @@
 
     monitor-enter p0
 
-    .line 125
+    .line 126
     if-eqz p1, :cond_1b
 
     :try_start_3
@@ -157,14 +157,14 @@
 
     if-ge v0, v1, :cond_1b
 
-    .line 126
+    .line 127
     iget-object v0, p0, Lradiant/KaraokeAudioProcessor$BufferPool;->free:Ljava/util/ArrayDeque;
 
     invoke-virtual {v0, p1}, Ljava/util/ArrayDeque;->addFirst(Ljava/lang/Object;)V
 
     goto :goto_1b
 
-    .line 124
+    .line 125
     :catchall_18
     move-exception p1
 
@@ -174,7 +174,7 @@
 
     throw p1
 
-    .line 128
+    .line 129
     :cond_1b
     :goto_1b
     monitor-exit p0

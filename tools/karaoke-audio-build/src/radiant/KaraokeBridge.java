@@ -46,9 +46,12 @@ public final class KaraokeBridge {
 
     /** Request flag bit0 of TX_SEPARATE_STEMS: also run the Inst model. */
     private static final int FLAG_NEED_INST = 1;
+    /** Request flag bit1: return pure Backing vocals B = KARA_2(O - I) in slot 0 when I runs. */
+    private static final int FLAG_CASCADE_B = 2;
     /** Bits of the stems mask returned by {@link #separateStems}. */
     public static final int STEMS_K = 1;
     public static final int STEMS_I = 2;
+    public static final int STEMS_B = 4;
 
     public static final int STEM_LEAD = 0;
     public static final int STEM_BACKING = 1;
@@ -599,7 +602,7 @@ public final class KaraokeBridge {
                 data.writeInt(windowBytes);
                 data.writeInt(outStartFrame);
                 data.writeInt(outFrames);
-                data.writeInt(wantInst ? FLAG_NEED_INST : 0);
+                data.writeInt(wantInst ? (FLAG_NEED_INST | FLAG_CASCADE_B) : 0);
             } else {
                 txCode = TX_SEPARATE_HOP;
                 data.writeString("karaoke");
@@ -627,7 +630,7 @@ public final class KaraokeBridge {
             if (prov != null) lastProvider = prov;
             lastMs = ms;
 
-            if ((mask & STEMS_K) == 0) {
+            if ((mask & (STEMS_K | STEMS_B)) == 0) {
                 return 0;
             }
             mapped.position(0);
@@ -636,7 +639,7 @@ public final class KaraokeBridge {
                 mapped.position(outBytes);
                 mapped.get(iOut, 0, outBytes);
             } else {
-                mask &= ~STEMS_I;
+                mask &= ~(STEMS_I | STEMS_B);
             }
             lastInstReturned = (mask & STEMS_I) != 0;
             return mask;

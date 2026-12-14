@@ -33,7 +33,7 @@
         }
     .end annotation
 
-    .line 195
+    .line 197
     iput-object p1, p0, Lradiant/KaraokeAudioProcessor$1;->this$0:Lradiant/KaraokeAudioProcessor;
 
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
@@ -46,11 +46,11 @@
 .method public run()V
     .registers 2
 
-    .line 198
+    .line 200
     iget-object v0, p0, Lradiant/KaraokeAudioProcessor$1;->this$0:Lradiant/KaraokeAudioProcessor;
 
     invoke-static {v0}, Lradiant/KaraokeAudioProcessor;->-$$Nest$mworkerLoop(Lradiant/KaraokeAudioProcessor;)V
 
-    .line 199
+    .line 201
     return-void
 .end method

@@ -172,7 +172,7 @@ class KaraokeDebugReceiver : BroadcastReceiver() {
                     data.writeInt(windowFrames * 4)
                     data.writeInt(outStart)
                     data.writeInt(outFrames)
-                    data.writeInt(if (needInst) KaraokeRelayEngine.FLAG_NEED_INST else 0)
+                    data.writeInt(if (needInst) (KaraokeRelayEngine.FLAG_NEED_INST or KaraokeRelayEngine.FLAG_CASCADE_B) else 0)
                     KaraokeRelayEngine.TX_SEPARATE_STEMS
                 }
                 shm.writeToParcel(data, 0)

@@ -48,8 +48,10 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         /** Trailing int of the TX_GET_STATUS reply: 2 = TX_SEPARATE_STEMS is available. */
         const val API_VERSION = 2
         const val FLAG_NEED_INST = 1
+        const val FLAG_CASCADE_B = 2
         const val MASK_K = 1
         const val MASK_I = 2
+        const val MASK_B = 4
 
         private const val SAMPLE_RATE = 44100.0
 
@@ -58,11 +60,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         private const val BUDGET_FRACTION = 0.9
         private const val SLOW_HOPS_BEFORE_FALLBACK = 3
 
-        // A relaxed-vote hop over this share of its budget (without denoise) moves the vote back to PERF_LEGACY:
-        // protects slower SoCs where the low vote does not keep up
-        private const val RELAXED_BOOST_FRACTION = 0.6
-
-        /** Hops at least this long may run the HTP at the relaxed vote; shorter ones keep the legacy vote. */
+        /** Hops at least this long run at PERF_RELAXED (burst race-to-idle -> PERF_IDLE); shorter ones keep PERF_LEGACY. */
         private const val RELAXED_MIN_HOP_MS = 1500.0
 
         private const val INST_IDLE_UNLOAD_MS = 60_000L
@@ -101,10 +99,10 @@ class KaraokeRelayEngine(context: Context) : Closeable {
     private var inShorts = ShortArray(0)
     private var kOut = ShortArray(0)
     private var iOut = ShortArray(0)
+    private var fullInstOut = ShortArray(0)
+    private var vShorts = ShortArray(0)
     private var denoiseAutoOff = false
     private var slowDenoiseHops = 0
-    private var slowRelaxedHops = 0
-    private var relaxedBoosted = false
 
     @Volatile var lastChunkMs = 0.0
         private set
@@ -291,7 +289,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         debugPerfMode?.let { return it }
         if (budgetMs < RELAXED_MIN_HOP_MS) return QnnStemSeparator.PERF_LEGACY
         if (guard >= 1) return QnnStemSeparator.PERF_THROTTLED
-        return if (relaxedBoosted) QnnStemSeparator.PERF_LEGACY else QnnStemSeparator.PERF_RELAXED
+        return QnnStemSeparator.PERF_RELAXED
     }
 
     private fun applyPerf(sep: QnnStemSeparator, mode: String) {
@@ -383,11 +381,12 @@ class KaraokeRelayEngine(context: Context) : Closeable {
             val buf: ByteBuffer = shm.map(OsConstants.PROT_READ or OsConstants.PROT_WRITE, 0, needBytes.toInt())
             mapped = buf
             val needInst = (reqFlags and FLAG_NEED_INST) != 0
+            val cascadeB = (reqFlags and FLAG_CASCADE_B) != 0
             // Inst model missing: start its download and answer with K only
             val instInstalled = needInst && ModelCatalog.isModelInstalled(app, "instrumental")
             if (needInst && !instInstalled) KaraokeModelDownloader.ensureInstalledAsync(app, "instrumental")
 
-            val err: String? = onNpu { runStemsOnNpu(buf, frames, outStartFrame, outFrames, needInst && instInstalled) }
+            val err: String? = onNpu { runStemsOnNpu(buf, frames, outStartFrame, outFrames, needInst && instInstalled, cascadeB) }
             if (err != null) return replyError(reply, err)
             reply?.apply {
                 writeNoException()
@@ -406,7 +405,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
     }
 
     /** NPU thread. Returns an error message, or null with the stems written to [buf]. */
-    private fun runStemsOnNpu(buf: ByteBuffer, frames: Int, outStart: Int, outFrames: Int, wantInst: Boolean): String? {
+    private fun runStemsOnNpu(buf: ByteBuffer, frames: Int, outStart: Int, outFrames: Int, wantInst: Boolean, cascadeB: Boolean): String? {
         val budgetMs = outFrames * 1000.0 / SAMPLE_RATE * BUDGET_FRACTION
         val guard = thermalGuardLevel()
         val denoise = (debugForceDenoise || (guard == 0 && !denoiseAutoOff && KaraokeSettings.isDenoiseEnabled(app)))
@@ -426,41 +425,69 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         lastPerfMode = perf
         val quietOnly = !debugForceDenoise
         val t0 = System.nanoTime()
-        applyPerf(kara, perf)
-        val okK = kara.separateWindow(inShorts, frames, outStart, outFrames, kOut, denoise, quietOnly)
-        val tK = System.nanoTime()
-        lastKMs = (tK - t0) / 1_000_000.0
-        var runs = kara.lastRunCount
-        var ortMs = if (kara.lastRunCount > 0) kara.lastOrtMs else 0.0
-        val denoised = denoise && kara.lastHopDenoised
-        if (!okK) return "QNN separation failed"
 
-        var mask = MASK_K
+        var mask = 0
+        var runs = 0
+        var ortMs = 0.0
+        var denoised = false
+        lastKMs = 0.0
         lastIMs = 0.0
+
         if (wantInst) {
             lastInstUseMs = SystemClock.elapsedRealtime()
-            if (guard >= 2) {
-                // SEVERE: K only until the phone cools down
-            } else if (instReady && inst.isLoaded) {
+            if (guard < 2 && instReady && inst.isLoaded) {
+                if (fullInstOut.size < sampleCount) fullInstOut = ShortArray(sampleCount)
+                if (vShorts.size < sampleCount) vShorts = ShortArray(sampleCount)
                 if (iOut.size < outSamples) iOut = ShortArray(outSamples)
+
                 applyPerf(inst, perf)
-                val okI = inst.separateWindow(inShorts, frames, outStart, outFrames, iOut, denoise, quietOnly)
-                lastIMs = (System.nanoTime() - tK) / 1_000_000.0
+                val okI = inst.separateWindow(inShorts, frames, 0, frames, fullInstOut, denoise, quietOnly)
+                val tI = System.nanoTime()
+                lastIMs = (tI - t0) / 1_000_000.0
                 if (okI) {
-                    mask = mask or MASK_I
-                    runs += inst.lastRunCount
-                    if (inst.lastRunCount > 0) ortMs += inst.lastOrtMs
+                    System.arraycopy(fullInstOut, outStart * 2, iOut, 0, outSamples)
+                    for (j in 0 until sampleCount) {
+                        vShorts[j] = (inShorts[j].toInt() - fullInstOut[j].toInt()).coerceIn(-32768, 32767).toShort()
+                    }
+                    applyPerf(kara, perf)
+                    val okB = kara.separateWindow(vShorts, frames, outStart, outFrames, kOut, denoise, quietOnly)
+                    lastKMs = (System.nanoTime() - tI) / 1_000_000.0
+                    if (!okB) return "QNN separation failed"
+                    runs = inst.lastRunCount + kara.lastRunCount
+                    ortMs = (if (inst.lastRunCount > 0) inst.lastOrtMs else 0.0) +
+                        (if (kara.lastRunCount > 0) kara.lastOrtMs else 0.0)
+                    denoised = denoise && (inst.lastHopDenoised || kara.lastHopDenoised)
+                    if (cascadeB) {
+                        mask = MASK_I or MASK_B
+                    } else {
+                        for (j in 0 until outSamples) {
+                            kOut[j] = (kOut[j].toInt() + iOut[j].toInt()).coerceIn(-32768, 32767).toShort()
+                        }
+                        mask = MASK_K or MASK_I
+                    }
                 } else {
-                    // Keep K flowing; drop the Inst session and retry it later
                     Log.w(TAG, "Inst pass failed; unloading Inst session, K only")
                     instReady = false
                     instFailedAtMs = SystemClock.elapsedRealtime()
                     inst.close()
                 }
-            } else {
+            } else if (guard < 2) {
                 requestInstLoad()
             }
         }
+
+        if (mask == 0) {
+            val tK0 = System.nanoTime()
+            applyPerf(kara, perf)
+            val okK = kara.separateWindow(inShorts, frames, outStart, outFrames, kOut, denoise, quietOnly)
+            lastKMs = (System.nanoTime() - tK0) / 1_000_000.0
+            if (!okK) return "QNN separation failed"
+            runs = kara.lastRunCount
+            ortMs = if (kara.lastRunCount > 0) kara.lastOrtMs else 0.0
+            denoised = denoise && kara.lastHopDenoised
+            mask = MASK_K
+        }
+
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
         lastChunkMs = elapsedMs
         lastMask = mask
@@ -468,7 +495,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         lastRunCount = runs
         lastOrtMs = ortMs
 
-        // Stems go out after the window was read: K at 0, I right after it
+        // Stems go out after the window was read: K (or B when MASK_B) at 0, I right after it
         buf.position(0)
         buf.asShortBuffer().put(kOut, 0, outSamples)
         if ((mask and MASK_I) != 0) {
@@ -476,7 +503,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
             buf.asShortBuffer().put(iOut, 0, outSamples)
         }
 
-        updateBudgetGuard(elapsedMs, budgetMs, denoised, perf)
+        updateBudgetGuard(elapsedMs, budgetMs, denoised)
         Log.i(TAG, "TX_SEPARATE_STEMS win=$frames hop=$outFrames mask=$mask ms=${"%.1f".format(elapsedMs)} " +
             "k=${"%.1f".format(lastKMs)} (${stageMs(kara)}) i=${"%.1f".format(lastIMs)}${if ((mask and MASK_I) != 0) " (${stageMs(inst)})" else ""} " +
             "perf=$perf denoise=$denoised thermal=$guard prov=${activeProvider()}")
@@ -486,19 +513,13 @@ class KaraokeRelayEngine(context: Context) : Closeable {
     private fun stageMs(sep: QnnStemSeparator): String =
         "stft ${"%.0f".format(sep.lastStftMs)} ort ${"%.0f".format(sep.lastOrtMs)} istft ${"%.0f".format(sep.lastIstftMs)}"
 
-    private fun updateBudgetGuard(elapsedMs: Double, budgetMs: Double, denoised: Boolean, perf: String) {
+    private fun updateBudgetGuard(elapsedMs: Double, budgetMs: Double, denoised: Boolean) {
         if (debugPerfMode != null) return
         if (denoised) {
             slowDenoiseHops = if (elapsedMs > budgetMs) slowDenoiseHops + 1 else 0
             if (slowDenoiseHops >= SLOW_HOPS_BEFORE_FALLBACK && !denoiseAutoOff) {
                 denoiseAutoOff = true
                 Log.w(TAG, "Denoise off for this session: hops take ${"%.0f".format(elapsedMs)} ms (budget ${"%.0f".format(budgetMs)} ms) on ${activeProvider()}")
-            }
-        } else if (perf == QnnStemSeparator.PERF_RELAXED && !relaxedBoosted) {
-            slowRelaxedHops = if (elapsedMs > budgetMs / BUDGET_FRACTION * RELAXED_BOOST_FRACTION) slowRelaxedHops + 1 else 0
-            if (slowRelaxedHops >= SLOW_HOPS_BEFORE_FALLBACK) {
-                relaxedBoosted = true
-                Log.w(TAG, "HTP vote $perf too slow (${"%.0f".format(elapsedMs)} ms per hop); using ${QnnStemSeparator.PERF_LEGACY} for this session")
             }
         }
     }
@@ -569,7 +590,7 @@ class KaraokeRelayEngine(context: Context) : Closeable {
         lastOrtMs = if (sep.lastRunCount > 0) sep.lastOrtMs else 0.0
         val denoised = denoise && sep.lastHopDenoised
         lastDenoised = denoised
-        if (requestedOutFrames > 0) updateBudgetGuard(elapsedMs, budgetMs, denoised, perf)
+        if (requestedOutFrames > 0) updateBudgetGuard(elapsedMs, budgetMs, denoised)
         if (!ok) return "QNN separation failed"
 
         val tagOp = if (requestedOutFrames > 0) "TX_SEPARATE_HOP" else "TX_SEPARATE_PCM"
@@ -594,10 +615,10 @@ class KaraokeRelayEngine(context: Context) : Closeable {
                 inShorts = ShortArray(0)
                 kOut = ShortArray(0)
                 iOut = ShortArray(0)
+                fullInstOut = ShortArray(0)
+                vShorts = ShortArray(0)
                 denoiseAutoOff = false
                 slowDenoiseHops = 0
-                slowRelaxedHops = 0
-                relaxedBoosted = false
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Unload failed: ${t.message}")
