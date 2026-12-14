@@ -1,7 +1,6 @@
 package com.meowarex.rlmobile.karaoke
 
 import android.content.Context
-import android.os.Build
 import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -72,7 +71,7 @@ object KaraokeLocalServer {
                 }
                 val ss = ServerSocket(PORT, 32, InetAddress.getByName("127.0.0.1"))
                 serverSocket = ss
-                Log.i(TAG, "Karaoke QNN server listening @ http://127.0.0.1:$PORT (SoC=${Build.SOC_MODEL})")
+                Log.i(TAG, "Karaoke QNN server listening @ http://127.0.0.1:$PORT (SoC=${KaraokeBackend.socModel()})")
 
                 while (isRunning && !ss.isClosed) {
                     val sock = ss.accept()
@@ -116,6 +115,8 @@ object KaraokeLocalServer {
     fun setKaraokeEnabled(context: Context, enabled: Boolean) {
         karaokeEnabled = enabled
         if (enabled) {
+            // First use: fetch the model this SoC needs without a trip to the Manager (progress notification)
+            KaraokeModelDownloader.ensureInstalledAsync(context, currentMode)
             KaraokeForegroundService.start(context)
             KaraokeForegroundService.updateNotification(context)
         } else {
@@ -260,7 +261,8 @@ object KaraokeLocalServer {
             return
         }
 
-        if (!sep.ensureLoaded(appContext, mode)) {
+        val denoise = KaraokeSettings.isDenoiseEnabled(appContext)
+        if (!sep.ensureLoaded(appContext, mode, denoise)) {
             lastError = "Failed initializing QNN session for $mode"
             sendJson(out, 500, """{"error":"${lastError}"}""")
             return
@@ -268,8 +270,11 @@ object KaraokeLocalServer {
 
         val trackId = params["trackId"]?.takeIf { it.isNotBlank() }
         val spec = ModelCatalog.getSpec(mode)
+        // Denoised stems get their own cache key, like the PC engine. Only quiet chunks are denoised, so a
+        // loud chunk is stored (and found) under the plain key, which keeps existing cache entries valid.
         if (trackId != null) {
-            val cached = cache?.tryLoadInstrumental(trackId, mode, spec.hash8)
+            val cached = (if (denoise) cache?.tryLoadInstrumental(trackId, mode, spec.hash8 + "dn") else null)
+                ?: cache?.tryLoadInstrumental(trackId, mode, spec.hash8)
             if (cached != null && cached.size == body.size / 2) {
                 val cachedBytes = shortsToBytesLe(cached)
                 sendBytes(out, 200, "application/octet-stream", cachedBytes)
@@ -290,7 +295,7 @@ object KaraokeLocalServer {
         val pcmOut = ShortArray(pcmIn.size)
         val t0 = System.nanoTime()
         state = "ai_active"
-        val ok = sep.separateChunk(pcmIn, frames, pcmOut)
+        val ok = sep.separateChunk(pcmIn, frames, pcmOut, denoise)
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
         lastChunkMs = (elapsedMs * 10.0).roundToLong() / 10.0
 
@@ -302,7 +307,8 @@ object KaraokeLocalServer {
 
         lastError = null
         if (trackId != null) {
-            cache?.saveInstrumental(trackId, mode, spec.hash8, pcmOut)
+            val cacheHash = if (sep.lastHopDenoised) spec.hash8 + "dn" else spec.hash8
+            cache?.saveInstrumental(trackId, mode, cacheHash, pcmOut)
         }
         sendBytes(out, 200, "application/octet-stream", shortsToBytesLe(pcmOut))
     }
@@ -313,7 +319,7 @@ object KaraokeLocalServer {
         lastError = null
         dlPool.execute {
             try {
-                ModelCatalog.downloadModel(appContext, mode) { p -> downloadProgress = p }
+                KaraokeModelDownloader.downloadWithNotification(appContext, mode) { p -> downloadProgress = p }
                 downloadProgress = -1f
             } catch (t: Throwable) {
                 downloadProgress = -1f
@@ -331,7 +337,9 @@ object KaraokeLocalServer {
             put("state", state)
             put("provider", separator?.activeProvider ?: "Idle")
             put("mode", currentMode)
-            put("socModel", Build.SOC_MODEL)
+            put("socModel", KaraokeBackend.socModel())
+            put("backend", KaraokeBackend.current(appContext).kind.label)
+            put("denoise", KaraokeSettings.isDenoiseEnabled(appContext))
             put("cacheEntries", entries)
             put("cacheMb", cacheMb)
             put("karaokeModelInstalled", ModelCatalog.isModelInstalled(appContext, "karaoke"))

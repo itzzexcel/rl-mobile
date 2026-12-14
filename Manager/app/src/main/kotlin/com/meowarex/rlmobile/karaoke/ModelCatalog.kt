@@ -19,7 +19,9 @@ data class MdxModelSpec(
     val hopLength: Int,
     val compensate: Float,
     val primaryStem: String,
-    val hash8: String
+    val hash8: String,
+    /** Original UVR FP32 model, used by the NNAPI backend (Exynos / Tensor) with relaxed FP16 compute. */
+    val fp32Url: String = ""
 )
 
 object ModelCatalog {
@@ -38,7 +40,8 @@ object ModelCatalog {
         hopLength = 1024,
         compensate = 1.065f,
         primaryStem = "Instrumental",
-        hash8 = "1d64a6d2"
+        hash8 = "1d64a6d2",
+        fp32Url = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_KARA_2.onnx"
     )
 
     val INSTRUMENTAL_SPEC = MdxModelSpec(
@@ -52,7 +55,8 @@ object ModelCatalog {
         hopLength = 1024,
         compensate = 1.022f,
         primaryStem = "Instrumental",
-        hash8 = "55657dd7"
+        hash8 = "55657dd7",
+        fp32Url = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx"
     )
 
     fun normalizeMode(mode: String?): String =
@@ -64,10 +68,26 @@ object ModelCatalog {
     fun getAppModelsDir(context: Context): File =
         File(context.getExternalFilesDir(null) ?: context.filesDir, "models")
 
+    /** NNAPI keeps its FP32 files apart so the QNN "outdated FP32 model" check never sees them. */
+    fun getNnapiModelsDir(context: Context): File = File(getAppModelsDir(context), "nnapi")
+
+    private fun usesNnapi(context: Context): Boolean =
+        KaraokeBackend.current(context).kind == KaraokeBackendKind.NNAPI
+
+    private fun nnapiModelFile(context: Context, spec: MdxModelSpec): File =
+        File(getNnapiModelsDir(context), spec.legacyFileName)
+
+    private fun isFp32ModelFile(file: File): Boolean =
+        file.exists() && file.length() > MAX_QUANTIZED_MODEL_BYTES
+
+    /** Short model format label for the UI. */
+    fun modelFormatLabel(context: Context): String = if (usesNnapi(context)) "FP32 (NNAPI FP16 compute)" else "QNN A16W16"
+
     fun isQuantizedModelFile(file: File): Boolean =
         file.exists() && file.length() in (MIN_MODEL_BYTES + 1)..MAX_QUANTIZED_MODEL_BYTES
 
     fun hasLegacyFp32Model(context: Context, mode: String?): Boolean {
+        if (usesNnapi(context)) return false
         val spec = getSpec(mode)
         val sdcardDir = File(Environment.getExternalStorageDirectory(), "RadiantLyrics/models")
         val appDir = getAppModelsDir(context)
@@ -81,6 +101,12 @@ object ModelCatalog {
 
     fun resolveModelFile(context: Context, mode: String?): File {
         val spec = getSpec(mode)
+        if (usesNnapi(context)) {
+            // Reuse an FP32 copy left by older builds instead of downloading it again
+            val sdcardFp32 = File(File(Environment.getExternalStorageDirectory(), "RadiantLyrics/models"), spec.legacyFileName)
+            return listOf(nnapiModelFile(context, spec), File(getAppModelsDir(context), spec.legacyFileName), sdcardFp32)
+                .firstOrNull { isFp32ModelFile(it) } ?: nnapiModelFile(context, spec)
+        }
         val sdcardDir = File(Environment.getExternalStorageDirectory(), "RadiantLyrics/models")
         val appDir = getAppModelsDir(context)
         val candidates = listOf(
@@ -93,12 +119,16 @@ object ModelCatalog {
         return File(appDir, spec.fileName)
     }
 
+    /** Whether [file] is a usable model for the current backend. */
+    fun isUsableModelFile(context: Context, file: File): Boolean =
+        if (usesNnapi(context)) isFp32ModelFile(file) else isQuantizedModelFile(file)
+
     fun isModelInstalled(context: Context, mode: String?): Boolean =
-        isQuantizedModelFile(resolveModelFile(context, mode))
+        KaraokeBackend.current(context).isSupported && isUsableModelFile(context, resolveModelFile(context, mode))
 
     fun getModelSizeMb(context: Context, mode: String?): Double {
         val f = resolveModelFile(context, mode)
-        if (!isQuantizedModelFile(f)) return 0.0
+        if (!isUsableModelFile(context, f)) return 0.0
         return kotlin.math.round((f.length() / (1024.0 * 1024.0)) * 10.0) / 10.0
     }
 
@@ -114,7 +144,9 @@ object ModelCatalog {
             File(appDir, spec.legacyFileName),
             File(appDir, "${spec.legacyFileName}.part"),
             File(sdcardDir, spec.fileName),
-            File(sdcardDir, spec.legacyFileName)
+            File(sdcardDir, spec.legacyFileName),
+            nnapiModelFile(context, spec),
+            File(getNnapiModelsDir(context), "${spec.legacyFileName}.part")
         )
         for (file in candidates) {
             if (file.exists() && file.delete()) {
@@ -131,23 +163,31 @@ object ModelCatalog {
     fun downloadModel(
         context: Context,
         mode: String?,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        onBytes: ((read: Long, total: Long) -> Unit)? = null
     ): File {
         val spec = getSpec(mode)
-        val dir = getAppModelsDir(context)
+        val backend = KaraokeBackend.current(context)
+        if (!backend.isSupported) {
+            throw IllegalStateException(backend.reason ?: "Karaoke is not supported on this SoC")
+        }
+        val nnapi = backend.kind == KaraokeBackendKind.NNAPI
+        val dir = if (nnapi) getNnapiModelsDir(context) else getAppModelsDir(context)
         if (!dir.exists()) dir.mkdirs()
 
-        val dest = File(dir, spec.fileName)
-        if (isQuantizedModelFile(dest)) {
+        val fileName = if (nnapi) spec.legacyFileName else spec.fileName
+        val url = if (nnapi) spec.fp32Url else spec.downloadUrl
+        val dest = File(dir, fileName)
+        if (isUsableModelFile(context, dest)) {
             onProgress(1f)
             return dest
         }
 
-        val part = File(dir, "${spec.fileName}.part")
-        Log.i(TAG, "Downloading ${spec.fileName} from ${spec.downloadUrl}")
+        val part = File(dir, "$fileName.part")
+        Log.i(TAG, "Downloading $fileName from $url (${backend.kind.label})")
         onProgress(0f)
 
-        val conn = (URL(spec.downloadUrl).openConnection() as HttpURLConnection).apply {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 20_000
             readTimeout = 60_000
@@ -156,7 +196,7 @@ object ModelCatalog {
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code downloading ${spec.fileName}")
+                throw IllegalStateException("HTTP $code downloading $fileName")
             }
             val totalBytes = conn.contentLengthLong
             conn.inputStream.use { input ->
@@ -169,6 +209,7 @@ object ModelCatalog {
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         readTotal += n
+                        onBytes?.invoke(readTotal, totalBytes)
                         if (totalBytes > 0) {
                             val now = System.currentTimeMillis()
                             if (now - lastReportMs >= 150) {
@@ -184,7 +225,7 @@ object ModelCatalog {
             if (!part.renameTo(dest)) {
                 throw IllegalStateException("Failed renaming ${part.name} to ${dest.name}")
             }
-            File(dir, spec.legacyFileName).takeIf { it.exists() }?.delete()
+            if (!nnapi) File(dir, spec.legacyFileName).takeIf { it.exists() }?.delete()
             File(context.cacheDir, "qnn_ctx").listFiles()?.forEach { f ->
                 if (f.name.startsWith("${spec.mode}_")) f.delete()
             }

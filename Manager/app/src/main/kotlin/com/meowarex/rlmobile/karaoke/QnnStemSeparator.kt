@@ -1,11 +1,11 @@
 package com.meowarex.rlmobile.karaoke
 
 import android.content.Context
-import android.os.Build
 import android.util.Log
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.providers.NNAPIFlags
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -13,6 +13,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.EnumSet
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -24,13 +27,39 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Qualcomm QNN (Hexagon HTP NPU -> QNN GPU -> NNAPI -> CPU) MDX-NET stem separator.
- * Shares the exact STFT/iSTFT and zero-per-chunk buffer design of PC karaoke-engine.
+ * On-device MDX-NET stem separator. The backend follows the SoC (see [KaraokeBackend]): QNN on the Hexagon HTP NPU
+ * for Snapdragon, NNAPI for Exynos / Tensor. Shares the exact STFT/iSTFT and zero-per-chunk buffer design of the
+ * PC karaoke-engine, including its UVR-style denoise: stem = (f(x) - f(-x)) / 2 cancels the model's hiss floor.
  */
 class QnnStemSeparator : Closeable {
+    /** Per-channel FFT state: L runs on the caller, R on [rightChannelExecutor], so STFT and iSTFT take half the time. */
+    private class ChannelDsp(nFft: Int) {
+        val fft = MixedRadixFft(nFft)
+        val winFrame = FloatArray(nFft)
+        val re = FloatArray(nFft)
+        val im = FloatArray(nFft)
+        val ifftRe = FloatArray(nFft)
+        val ifftIm = FloatArray(nFft)
+        val ifftTime = FloatArray(nFft)
+    }
+
     companion object {
         private const val TAG = "KaraokeQNN"
         private const val INV_32768 = 1f / 32768f
+
+        // Denoise batch per backend, from on-device timing (see runSelfTest "denoise" entries).
+        // QNN: the A16W16 models have a fixed batch of 1 (SM8735: f(x) + f(-x) as two calls, ~145 ms each).
+        private const val QNN_DENOISE_BATCH = 1
+        private const val NNAPI_DENOISE_BATCH = 1
+
+        /**
+         * The model hiss sits near -70 dBFS: masked under loud music, audible only in quiet passages. Denoise runs
+         * on hops whose input is quieter than this, so loud hops keep the single-pass cost.
+         */
+        private const val QUIET_DENOISE_DBFS = -35.0
+
+        /** Debug override: `echo 2 > files/karaoke_denoise_batch` (1 or 2) to time the other layout. */
+        private const val DENOISE_BATCH_OVERRIDE_FILE = "karaoke_denoise_batch"
 
         internal fun detectHtpArch(socModel: String): String? {
             val s = socModel.trim().uppercase()
@@ -64,6 +93,16 @@ class QnnStemSeparator : Closeable {
     var loadedMode: String = ""
         private set
 
+    /** Whether the last separateWindow call actually ran the denoise pass. */
+    @Volatile
+    var lastHopDenoised: Boolean = false
+        private set
+
+    /** Session batch: 2 runs f(x) and f(-x) in one call for denoise; 1 runs them as two calls. */
+    @Volatile
+    var loadedBatch: Int = 1
+        private set
+
     @Volatile
     var lastStftMs: Double = 0.0
         private set
@@ -76,16 +115,12 @@ class QnnStemSeparator : Closeable {
     var lastIstftMs: Double = 0.0
         private set
 
-    private var fft: MixedRadixFft? = null
+    private var dspL: ChannelDsp? = null
+    private var dspR: ChannelDsp? = null
+    private var rightChannelExecutor: ExecutorService? = null
     private var window = FloatArray(0)
     private var padL = FloatArray(0)
     private var padR = FloatArray(0)
-    private var winFrame = FloatArray(0)
-    private var fftRe = FloatArray(0)
-    private var fftIm = FloatArray(0)
-    private var ifftRe = FloatArray(0)
-    private var ifftIm = FloatArray(0)
-    private var ifftTime = FloatArray(0)
     private var olaOutL = FloatArray(0)
     private var olaOutR = FloatArray(0)
     private var olaInvNorm = FloatArray(0)
@@ -93,6 +128,7 @@ class QnnStemSeparator : Closeable {
     private var inputFloatBuffer: FloatBuffer? = null
     private var inputScratch = FloatArray(0)
     private var outputScratch = FloatArray(0)
+    private var denoiseFxScratch = FloatArray(0) // f(x) while a batch-1 session runs f(-x)
     private var zeroBiasScratch = FloatArray(0)
     private var inputName = "input"
     private var outputName = "output"
@@ -105,14 +141,23 @@ class QnnStemSeparator : Closeable {
         (spec.dimT - 1) * spec.hopLength
     }
 
-    fun ensureLoaded(context: Context, mode: String): Boolean {
+    fun ensureLoaded(context: Context, mode: String, denoise: Boolean = false): Boolean {
         val normalized = ModelCatalog.normalizeMode(mode)
+        val backend = KaraokeBackend.current(context)
+        // Batch is fixed per backend (not per call) so switching denoise on/off, or the real-time guard turning it
+        // off, never forces a session rebuild mid-playback
+        val batch = batchForDenoise(context, backend.kind)
         synchronized(lock) {
-            if (session != null && loadedMode == normalized) {
+            if (session != null && loadedMode == normalized && loadedBatch == batch) {
                 lastLoadError = null
                 return true
             }
             lastLoadError = null
+            if (!backend.isSupported) {
+                lastLoadError = backend.reason ?: "Unsupported SoC"
+                Log.w(TAG, "${lastLoadError} (${backend.vendor} ${backend.socModel})")
+                return false
+            }
             val modelFile = ModelCatalog.resolveModelFile(context, normalized)
             if (!modelFile.exists() || modelFile.length() <= 1_000_000L) {
                 val msg = if (ModelCatalog.hasLegacyFp32Model(context, normalized)) {
@@ -124,7 +169,7 @@ class QnnStemSeparator : Closeable {
                 Log.w(TAG, "$msg: ${modelFile.absolutePath}")
                 return false
             }
-            if (!ModelCatalog.isQuantizedModelFile(modelFile)) {
+            if (!ModelCatalog.isUsableModelFile(context, modelFile)) {
                 val msg = "Unquantized FP32 model (${modelFile.length() / (1024 * 1024)} MB) is unsupported on-device — re-download QNN A16W16 in Manager"
                 lastLoadError = msg
                 Log.w(TAG, "$msg: ${modelFile.absolutePath}")
@@ -133,22 +178,68 @@ class QnnStemSeparator : Closeable {
 
             val spec = ModelCatalog.getSpec(normalized)
             val ortEnv = env ?: OrtEnvironment.getEnvironment("KaraokeQNN").also { env = it }
-            val created = createSessionWithProviderFallback(context, ortEnv, modelFile, spec)
-                ?: return false
-
+            // Old session goes first: two MDX sessions at once ran SM8650 out of memory
             closeSessionLocked()
+            activeSpec = null
+            loadedMode = ""
+            activeProvider = "Idle"
+            val created = (if (backend.kind == KaraokeBackendKind.NNAPI) {
+                createNnapiSession(ortEnv, modelFile, batch)
+            } else {
+                createSessionWithProviderFallback(context, ortEnv, modelFile, spec, batch)
+            }) ?: return false
+
             session = created.first
             activeProvider = created.second
             activeSpec = spec
             loadedMode = normalized
+            loadedBatch = batch
 
             inputName = session!!.inputNames.firstOrNull() ?: "input"
             outputName = session!!.outputNames.firstOrNull() ?: "output"
 
             allocateWorkspaceLocked(spec)
-            calibrateZeroBiasLocked(ortEnv, created.first, spec, isLegacyA16W8 = modelFile.length() < 20_000_000L)
-            Log.i(TAG, "Loaded MDX-NET '${spec.mode}' (${modelFile.length() / (1024 * 1024)} MB) on $activeProvider (SoC=${Build.SOC_MODEL}, shape=[1,4,${spec.dimF},${spec.dimT}], n_fft=${spec.nFft})")
+            calibrateZeroBiasLocked(
+                ortEnv, created.first, spec,
+                isLegacyA16W8 = backend.kind == KaraokeBackendKind.QNN_HTP && modelFile.length() < 20_000_000L
+            )
+            Log.i(TAG, "Loaded MDX-NET '${spec.mode}' (${modelFile.length() / (1024 * 1024)} MB) on $activeProvider (${backend.vendor} ${backend.socModel}, shape=[$batch,4,${spec.dimF},${spec.dimT}], n_fft=${spec.nFft})")
             return true
+        }
+    }
+
+    private fun batchForDenoise(context: Context, kind: KaraokeBackendKind): Int {
+        val override = try {
+            File(context.filesDir, DENOISE_BATCH_OVERRIDE_FILE).takeIf { it.exists() }?.readText()?.trim()?.toIntOrNull()
+        } catch (_: Throwable) {
+            null
+        }
+        // The QNN A16W16 QDQ models are exported with batch fixed at 1, so only NNAPI (FP32, dynamic batch) can use 2
+        if ((override == 1 || override == 2) && kind == KaraokeBackendKind.NNAPI) return override
+        return when (kind) {
+            KaraokeBackendKind.QNN_HTP -> QNN_DENOISE_BATCH
+            KaraokeBackendKind.NNAPI -> NNAPI_DENOISE_BATCH
+            KaraokeBackendKind.UNSUPPORTED -> 1
+        }
+    }
+
+    /**
+     * NNAPI (Samsung Exynos NPU, Google Tensor TPU): FP32 model, FP16 compute inside the driver. CPU_DISABLED keeps
+     * NNAPI's slow reference CPU device out; ops the NPU driver rejects run on ORT's own CPU EP.
+     */
+    private fun createNnapiSession(ortEnv: OrtEnvironment, modelFile: File, batch: Int): Pair<OrtSession, String>? {
+        return try {
+            OrtSession.SessionOptions().use { opts ->
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // NNAPI needs fully static shapes
+                opts.setSymbolicDimensionValue("batch_size", batch.toLong())
+                opts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
+                ortEnv.createSession(modelFile.absolutePath, opts) to "NNAPI-FP16"
+            }
+        } catch (t: Throwable) {
+            lastLoadError = "NNAPI init failed on ${KaraokeBackend.socModel()}: ${t.message ?: t.javaClass.simpleName}"
+            Log.e(TAG, lastLoadError!!, t)
+            null
         }
     }
 
@@ -156,7 +247,8 @@ class QnnStemSeparator : Closeable {
         context: Context,
         ortEnv: OrtEnvironment,
         modelFile: File,
-        spec: MdxModelSpec
+        spec: MdxModelSpec,
+        batch: Int
     ): Pair<OrtSession, String>? {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val dspLibPath = "$nativeDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/vendor/lib64/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
@@ -180,7 +272,7 @@ class QnnStemSeparator : Closeable {
             return try {
                 OrtSession.SessionOptions().use { opts ->
                     opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    opts.setSymbolicDimensionValue("batch_size", 1L)
+                    opts.setSymbolicDimensionValue("batch_size", batch.toLong())
                     if (strict) {
                         opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
                     }
@@ -210,7 +302,7 @@ class QnnStemSeparator : Closeable {
             "htp_graph_finalization_optimization_mode" to "1",
             "vtcm_mb" to "8"
         )
-        val detectedArch = detectHtpArch(Build.SOC_MODEL)
+        val detectedArch = detectHtpArch(KaraokeBackend.socModel())
         val qdqHtpExplicitOpts = buildMap {
             put("backend_path", File(nativeDir, "libQnnHtp.so").absolutePath)
             if (detectedArch != null) {
@@ -222,8 +314,10 @@ class QnnStemSeparator : Closeable {
         }
 
         val ctxDir = File(context.cacheDir, "qnn_ctx").apply { mkdirs() }
-        val socSafe = Build.SOC_MODEL.uppercase().replace(Regex("[^A-Z0-9_-]"), "").ifBlank { "SOC" }
-        val ctxOnnx = File(ctxDir, "${spec.mode}_qdq_${socSafe}_o1_${modelFile.length()}_${spec.hash8}.onnx")
+        val socSafe = KaraokeBackend.socModel().uppercase().replace(Regex("[^A-Z0-9_-]"), "").ifBlank { "SOC" }
+        // Batch-1 keeps the original name so existing context binaries stay valid
+        val batchTag = if (batch == 1) "o1" else "o1_b$batch"
+        val ctxOnnx = File(ctxDir, "${spec.mode}_qdq_${socSafe}_${batchTag}_${modelFile.length()}_${spec.hash8}.onnx")
         if (ctxOnnx.exists() && ctxOnnx.length() > 100_000L) {
             tryCreateQnnSession("QNN-HTP", ctxOnnx.absolutePath, qdqHtpAutoOpts, strict = true)?.let {
                 Log.i(TAG, "Loaded QNN-HTP cached context binary: ${ctxOnnx.name}")
@@ -239,7 +333,7 @@ class QnnStemSeparator : Closeable {
             return it
         }
 
-        lastLoadError = "QNN-HTP init failed on ${Build.SOC_MODEL.ifBlank { Build.BOARD }}: ${lastErr ?: "unknown"}"
+        lastLoadError = "QNN-HTP init failed on ${KaraokeBackend.socModel()}: ${lastErr ?: "unknown"}"
         Log.e(TAG, lastLoadError!!)
         return null
     }
@@ -249,16 +343,16 @@ class QnnStemSeparator : Closeable {
         val paddedLen = nSamples + spec.nFft
         val tensorLen = 4 * spec.dimF * spec.dimT
 
-        fft = MixedRadixFft(spec.nFft)
+        dspL = ChannelDsp(spec.nFft)
+        dspR = ChannelDsp(spec.nFft)
+        if (rightChannelExecutor == null) {
+            rightChannelExecutor = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "KaraokeDspR").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }
+            }
+        }
         window = MixedRadixFft.createPeriodicHannWindow(spec.nFft)
         padL = FloatArray(paddedLen)
         padR = FloatArray(paddedLen)
-        winFrame = FloatArray(spec.nFft)
-        fftRe = FloatArray(spec.nFft)
-        fftIm = FloatArray(spec.nFft)
-        ifftRe = FloatArray(spec.nFft)
-        ifftIm = FloatArray(spec.nFft)
-        ifftTime = FloatArray(spec.nFft)
         olaOutL = FloatArray(paddedLen)
         olaOutR = FloatArray(paddedLen)
         olaInvNorm = FloatArray(paddedLen)
@@ -275,9 +369,11 @@ class QnnStemSeparator : Closeable {
             olaInvNorm[i] = 1f / max(1e-7f, normAccum[i])
         }
 
-        inputScratch = FloatArray(tensorLen)
-        outputScratch = FloatArray(tensorLen)
-        inputFloatBuffer = ByteBuffer.allocateDirect(tensorLen * 4)
+        inputScratch = FloatArray(loadedBatch * tensorLen)
+        outputScratch = FloatArray(loadedBatch * tensorLen)
+        // Batch-1 denoise keeps f(x) here while f(-x) runs; allocated up front, not on the first quiet hop
+        denoiseFxScratch = if (loadedBatch == 1) FloatArray(tensorLen) else FloatArray(0)
+        inputFloatBuffer = ByteBuffer.allocateDirect(loadedBatch * tensorLen * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
     }
@@ -290,13 +386,13 @@ class QnnStemSeparator : Closeable {
     ) {
         val tensorLen = 4 * spec.dimF * spec.dimT
         val directBuf = inputFloatBuffer ?: return
-        val scratch = FloatArray(tensorLen)
+        val scratch = FloatArray(loadedBatch * tensorLen)
         try {
             inputScratch.fill(0f)
             directBuf.clear()
             directBuf.put(inputScratch)
             directBuf.rewind()
-            val shape = longArrayOf(1L, 4L, spec.dimF.toLong(), spec.dimT.toLong())
+            val shape = longArrayOf(loadedBatch.toLong(), 4L, spec.dimF.toLong(), spec.dimT.toLong())
             OnnxTensor.createTensor(ortEnv, directBuf, shape).use { inputTensor ->
                 sess.run(mapOf(inputName to inputTensor)).use { result ->
                     val outVal = result.iterator().next().value as OnnxTensor
@@ -306,11 +402,11 @@ class QnnStemSeparator : Closeable {
                 }
             }
             var maxBias = 0f
-            for (v in scratch) {
-                val av = abs(v)
+            for (i in 0 until tensorLen) {
+                val av = abs(scratch[i])
                 if (av > maxBias) maxBias = av
             }
-            zeroBiasScratch = if (isLegacyA16W8 && maxBias > 0.25f) scratch else FloatArray(0)
+            zeroBiasScratch = if (isLegacyA16W8 && maxBias > 0.25f) scratch.copyOf(tensorLen) else FloatArray(0)
             Log.i(TAG, "Calibrated QNN-HTP zero-bias for '${spec.mode}' (max=${"%.4f".format(maxBias)}, subtract=${zeroBiasScratch.isNotEmpty()})")
         } catch (t: Throwable) {
             zeroBiasScratch = FloatArray(0)
@@ -321,20 +417,85 @@ class QnnStemSeparator : Closeable {
     fun separateChunk(
         stereoPcm16In: ShortArray,
         validFrames: Int,
-        instPcm16Out: ShortArray
-    ): Boolean = separateWindow(stereoPcm16In, validFrames, 0, validFrames, instPcm16Out)
+        instPcm16Out: ShortArray,
+        denoise: Boolean = false,
+        quietOnly: Boolean = true
+    ): Boolean = separateWindow(stereoPcm16In, validFrames, 0, validFrames, instPcm16Out, denoise, quietOnly)
+
+    private fun runModelLocked(sess: OrtSession, ortEnv: OrtEnvironment, directBuf: FloatBuffer, shape: LongArray, count: Int) {
+        directBuf.clear()
+        directBuf.put(inputScratch, 0, count)
+        directBuf.rewind()
+        OnnxTensor.createTensor(ortEnv, directBuf, shape).use { inputTensor ->
+            sess.run(mapOf(inputName to inputTensor)).use { result ->
+                val outVal = result.iterator().next().value as OnnxTensor
+                val outFb = outVal.floatBuffer
+                outFb.rewind()
+                outFb.get(outputScratch, 0, count)
+            }
+        }
+    }
+
+    /** Forward STFT of one channel into the (re, im) planes of [inputScratch]. */
+    private fun stftChannel(d: ChannelDsp, pad: FloatArray, reBase: Int, imBase: Int, spec: MdxModelSpec) {
+        val dimF = spec.dimF
+        val dimT = spec.dimT
+        for (t in 0 until dimT) {
+            val off = t * spec.hopLength
+            for (n in 0 until spec.nFft) d.winFrame[n] = pad[off + n] * window[n]
+            d.fft.forward(d.winFrame, d.re, d.im)
+            for (f in 0 until dimF) {
+                val cell = f * dimT + t
+                inputScratch[reBase + cell] = d.re[f]
+                inputScratch[imBase + cell] = d.im[f]
+            }
+        }
+    }
+
+    /** Inverse STFT + overlap-add of one channel from [outputScratch], frames [tStart]..[tEnd] only. */
+    private fun istftChannel(d: ChannelDsp, reBase: Int, imBase: Int, ola: FloatArray, tStart: Int, tEnd: Int, spec: MdxModelSpec) {
+        val dimF = spec.dimF
+        val dimT = spec.dimT
+        val halfFft = spec.nFft / 2
+        for (t in tStart..tEnd) {
+            val off = t * spec.hopLength
+            d.ifftRe.fill(0f)
+            d.ifftIm.fill(0f)
+            for (f in 0 until dimF) {
+                val cell = f * dimT + t
+                val re = outputScratch[reBase + cell]
+                val im = outputScratch[imBase + cell]
+                d.ifftRe[f] = re
+                d.ifftIm[f] = im
+                if (f in 1 until halfFft) {
+                    val mir = spec.nFft - f
+                    d.ifftRe[mir] = re
+                    d.ifftIm[mir] = -im
+                }
+            }
+            d.fft.inverse(d.ifftRe, d.ifftIm, d.ifftTime)
+            for (n in 0 until spec.nFft) {
+                ola[off + n] += d.ifftTime[n] * window[n]
+            }
+        }
+    }
 
     fun separateWindow(
         stereoPcm16In: ShortArray,
         validFrames: Int,
         outStartFrame: Int,
         outFrames: Int,
-        instPcm16Out: ShortArray
+        instPcm16Out: ShortArray,
+        denoise: Boolean = false,
+        /** Denoise only quiet hops (see QUIET_DENOISE_DBFS); the self-test passes false to time the worst case. */
+        quietOnly: Boolean = true
     ): Boolean = synchronized(lock) {
         val sess = session ?: return@synchronized false
         val spec = activeSpec ?: return@synchronized false
         val ortEnv = env ?: return@synchronized false
-        val localFft = fft ?: return@synchronized false
+        val left = dspL ?: return@synchronized false
+        val right = dspR ?: return@synchronized false
+        val exec = rightChannelExecutor ?: return@synchronized false
         val directBuf = inputFloatBuffer ?: return@synchronized false
 
         val nSamples = (spec.dimT - 1) * spec.hopLength
@@ -355,8 +516,23 @@ class QnnStemSeparator : Closeable {
         }
         if (peakAbs <= 8) {
             instPcm16Out.fill(0, 0, safeOutFrames * 2)
+            lastHopDenoised = false
             return@synchronized true
         }
+
+        var useDenoise = denoise
+        if (denoise && quietOnly) {
+            var sumSq = 0.0
+            val from = safeOutStart * 2
+            val to = (safeOutStart + safeOutFrames) * 2
+            for (i in from until to) {
+                val v = stereoPcm16In[i] * INV_32768
+                sumSq += v * v
+            }
+            val rmsDb = 10.0 * kotlin.math.log10(sumSq / (to - from).coerceAtLeast(1) + 1e-20)
+            useDenoise = rmsDb < QUIET_DENOISE_DBFS
+        }
+        lastHopDenoised = useDenoise
 
         padL.fill(0f, 0, paddedLen)
         padR.fill(0f, 0, paddedLen)
@@ -388,44 +564,39 @@ class QnnStemSeparator : Closeable {
         val ch3 = 3 * ftStride
 
         val tStft0 = System.nanoTime()
-        for (t in 0 until dimT) {
-            val off = t * spec.hopLength
+        val rightStft = exec.submit { stftChannel(right, padR, ch2, ch3, spec) }
+        stftChannel(left, padL, ch0, ch1, spec)
+        rightStft.get()
 
-            for (n in 0 until spec.nFft) winFrame[n] = padL[off + n] * window[n]
-            localFft.forward(winFrame, fftRe, fftIm)
-            for (f in 0 until dimF) {
-                val cell = f * dimT + t
-                inputScratch[ch0 + cell] = fftRe[f]
-                inputScratch[ch1 + cell] = fftIm[f]
-            }
-
-            for (n in 0 until spec.nFft) winFrame[n] = padR[off + n] * window[n]
-            localFft.forward(winFrame, fftRe, fftIm)
-            for (f in 0 until dimF) {
-                val cell = f * dimT + t
-                inputScratch[ch2 + cell] = fftRe[f]
-                inputScratch[ch3 + cell] = fftIm[f]
-            }
-        }
-
-        directBuf.clear()
-        directBuf.put(inputScratch)
-        directBuf.rewind()
         val tOrt0 = System.nanoTime()
         lastStftMs = (tOrt0 - tStft0) / 1_000_000.0
 
-        val shape = longArrayOf(1L, 4L, dimF.toLong(), dimT.toLong())
-        OnnxTensor.createTensor(ortEnv, directBuf, shape).use { inputTensor ->
-            sess.run(mapOf(inputName to inputTensor)).use { result ->
-                val outVal = result.iterator().next().value as OnnxTensor
-                val outFb = outVal.floatBuffer
-                outFb.rewind()
-                outFb.get(outputScratch, 0, outputScratch.size)
-            }
-        }
-        if (zeroBiasScratch.size == outputScratch.size) {
-            for (i in outputScratch.indices) {
-                outputScratch[i] -= zeroBiasScratch[i]
+        // UVR-style denoise: stem = (f(x) - f(-x)) / 2. The model's input-independent hiss floor (and any f(0)
+        // bias) cancels; the stem is kept. The STFT is linear, so -x is the negated input tensor.
+        val len = 4 * ftStride
+        val batch = loadedBatch
+        val shape = longArrayOf(batch.toLong(), 4L, dimF.toLong(), dimT.toLong())
+        if (batch == 2) {
+            // Slot 1 holds -x (or zeros without denoise): one call computes f(x) and f(-x)
+            if (useDenoise) for (i in 0 until len) inputScratch[len + i] = -inputScratch[i]
+            else inputScratch.fill(0f, len, 2 * len)
+            runModelLocked(sess, ortEnv, directBuf, shape, 2 * len)
+            if (useDenoise) for (i in 0 until len) outputScratch[i] = 0.5f * (outputScratch[i] - outputScratch[len + i])
+        } else if (useDenoise) {
+            // Batch-1 session: f(-x) as a second call, staged in the upper half of the scratch arrays
+            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            if (denoiseFxScratch.size < len) denoiseFxScratch = FloatArray(len)
+            val fx = denoiseFxScratch
+            System.arraycopy(outputScratch, 0, fx, 0, len)
+            for (i in 0 until len) inputScratch[i] = -inputScratch[i]
+            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            for (i in 0 until len) outputScratch[i] = 0.5f * (fx[i] - outputScratch[i])
+        } else {
+            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            if (zeroBiasScratch.size == len) {
+                for (i in 0 until len) {
+                    outputScratch[i] -= zeroBiasScratch[i]
+                }
             }
         }
 
@@ -442,47 +613,9 @@ class QnnStemSeparator : Closeable {
 
         olaOutL.fill(0f, 0, paddedLen)
         olaOutR.fill(0f, 0, paddedLen)
-        for (t in tStart..tEnd) {
-            val off = t * spec.hopLength
-
-            ifftRe.fill(0f)
-            ifftIm.fill(0f)
-            for (f in 0 until dimF) {
-                val cell = f * dimT + t
-                val re = outputScratch[ch0 + cell]
-                val im = outputScratch[ch1 + cell]
-                ifftRe[f] = re
-                ifftIm[f] = im
-                if (f in 1 until halfFft) {
-                    val mir = spec.nFft - f
-                    ifftRe[mir] = re
-                    ifftIm[mir] = -im
-                }
-            }
-            localFft.inverse(ifftRe, ifftIm, ifftTime)
-            for (n in 0 until spec.nFft) {
-                olaOutL[off + n] += ifftTime[n] * window[n]
-            }
-
-            ifftRe.fill(0f)
-            ifftIm.fill(0f)
-            for (f in 0 until dimF) {
-                val cell = f * dimT + t
-                val re = outputScratch[ch2 + cell]
-                val im = outputScratch[ch3 + cell]
-                ifftRe[f] = re
-                ifftIm[f] = im
-                if (f in 1 until halfFft) {
-                    val mir = spec.nFft - f
-                    ifftRe[mir] = re
-                    ifftIm[mir] = -im
-                }
-            }
-            localFft.inverse(ifftRe, ifftIm, ifftTime)
-            for (n in 0 until spec.nFft) {
-                olaOutR[off + n] += ifftTime[n] * window[n]
-            }
-        }
+        val rightIstft = exec.submit { istftChannel(right, ch2, ch3, olaOutR, tStart, tEnd, spec) }
+        istftChannel(left, ch0, ch1, olaOutL, tStart, tEnd, spec)
+        rightIstft.get()
         lastIstftMs = (System.nanoTime() - tIstft0) / 1_000_000.0
 
         val comp = spec.compensate
@@ -621,6 +754,38 @@ class QnnStemSeparator : Closeable {
                     entry.put("buzzFoldedPeakPcm", buzzHarmMaxPcm)
                     entry.put("ok", ok && rms > 1e-5 && zeroPeak == 0 && buzzHarmMaxPcm < 5.0)
                     if (!ok || rms <= 1e-5 || zeroPeak != 0 || buzzHarmMaxPcm >= 5.0) allPassed = false
+
+                    // Denoise: hiss floor (8-14 kHz) on a quiet 440 Hz tone, raw vs (f(x) - f(-x)) / 2, plus hop timing
+                    val quietIn = ShortArray(frames * 2)
+                    for (i in 0 until frames) {
+                        val v = (sin(2.0 * PI * 440.0 * i / 44100.0) * 40.0).roundToInt().toShort() // about -58 dBFS
+                        quietIn[i * 2] = v
+                        quietIn[i * 2 + 1] = v
+                    }
+                    val quietOut = ShortArray(frames * 2)
+                    separateChunk(quietIn, frames, quietOut, denoise = false)
+                    val rawHissDb = bandEnergyDb(quietOut, frames, 8000.0, 14000.0)
+                    val dnLoaded = ensureLoaded(context, mode, denoise = true)
+                    if (dnLoaded) {
+                        separateChunk(quietIn, frames, quietOut, denoise = true, quietOnly = false)
+                        val dnHissDb = bandEnergyDb(quietOut, frames, 8000.0, 14000.0)
+                        separateWindow(pcmIn, frames, frames - 2048 - 24576, 24576, hopOut, denoise = true, quietOnly = false) // warm-up
+                        val td0 = System.nanoTime()
+                        separateWindow(pcmIn, frames, frames - 2048 - 24576, 24576, hopOut, denoise = true, quietOnly = false)
+                        val dnHopMs = (System.nanoTime() - td0) / 1_000_000.0
+                        val budgetMs = 24576 * 1000.0 / 44100.0
+                        Log.i(TAG, "SelfTest '$mode' denoise: batch=$loadedBatch hopMs=${"%.1f".format(dnHopMs)} (budget ${"%.0f".format(budgetMs)}) ort=${"%.1f".format(lastOrtMs)} hiss raw=${"%.1f".format(rawHissDb)} dB denoised=${"%.1f".format(dnHissDb)} dB")
+                        entry.put("denoise", JSONObject().apply {
+                            put("batch", loadedBatch)
+                            put("hopMs", dnHopMs)
+                            put("ortMs", lastOrtMs)
+                            put("realtime", dnHopMs < budgetMs * 0.9)
+                            put("hissRawDb", rawHissDb)
+                            put("hissDenoisedDb", dnHissDb)
+                        })
+                    } else {
+                        entry.put("denoise", JSONObject().put("error", lastLoadError ?: "denoise session failed"))
+                    }
                 } else {
                     entry.put("error", lastLoadError ?: "QNN-HTP init failed")
                     allPassed = false
@@ -636,30 +801,50 @@ class QnnStemSeparator : Closeable {
         }
         report.put("onnx", onnxResults)
         report.put("passed", allPassed)
-        report.put("socModel", Build.SOC_MODEL)
+        report.put("socModel", KaraokeBackend.socModel())
         return report.toString()
+    }
+
+    /** Energy (dB, arbitrary reference) of channel 0 between [loHz] and [hiHz], averaged over 2048-point frames. */
+    private fun bandEnergyDb(pcm: ShortArray, frames: Int, loHz: Double, hiHz: Double): Double {
+        val n = 2048
+        val f = MixedRadixFft(n)
+        val win = MixedRadixFft.createPeriodicHannWindow(n)
+        val x = FloatArray(n)
+        val re = FloatArray(n)
+        val im = FloatArray(n)
+        val lo = (loHz * n / 44100.0).toInt()
+        val hi = (hiHz * n / 44100.0).toInt()
+        var acc = 0.0
+        var count = 0
+        var start = 8192
+        while (start + n <= frames - 8192) {
+            for (i in 0 until n) x[i] = pcm[(start + i) * 2] * INV_32768 * win[i]
+            f.forward(x, re, im)
+            for (k in lo until hi) acc += (re[k] * re[k] + im[k] * im[k]).toDouble()
+            count++
+            start += n
+        }
+        return 10.0 * kotlin.math.log10(acc / count.coerceAtLeast(1) + 1e-20)
     }
 
     private fun closeSessionLocked() {
         try { session?.close() } catch (_: Throwable) {}
         session = null
-        fft = null
+        dspL = null
+        dspR = null
         window = FloatArray(0)
         padL = FloatArray(0)
         padR = FloatArray(0)
-        winFrame = FloatArray(0)
-        fftRe = FloatArray(0)
-        fftIm = FloatArray(0)
-        ifftRe = FloatArray(0)
-        ifftIm = FloatArray(0)
-        ifftTime = FloatArray(0)
         olaOutL = FloatArray(0)
         olaOutR = FloatArray(0)
         olaInvNorm = FloatArray(0)
         inputScratch = FloatArray(0)
         outputScratch = FloatArray(0)
+        denoiseFxScratch = FloatArray(0)
         zeroBiasScratch = FloatArray(0)
         inputFloatBuffer = null
+        loadedBatch = 1
     }
 
     fun unloadIfMode(mode: String) {
@@ -680,6 +865,8 @@ class QnnStemSeparator : Closeable {
             closeSessionLocked()
             try { env?.close() } catch (_: Throwable) {}
             env = null
+            rightChannelExecutor?.shutdown()
+            rightChannelExecutor = null
             activeSpec = null
             loadedMode = ""
             activeProvider = "Idle"

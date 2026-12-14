@@ -68,6 +68,23 @@ android {
         }
     }
 
+    // QNN (Qualcomm Snapdragon) and NNAPI (Samsung Exynos / Google Tensor) need different ONNX Runtime
+    // AARs that ship the same libonnxruntime.so + Java classes, so they cannot share one APK.
+    flavorDimensions += "npu"
+    productFlavors {
+        create("qnn") {
+            dimension = "npu"
+            isDefault = true
+        }
+        create("nnapi") {
+            dimension = "npu"
+            applicationIdSuffix = ".nnapi"
+            versionNameSuffix = "-nnapi"
+            // Exynos / Tensor phones are all arm64; drops the armeabi-v7a and x86_64 ORT libs (~40 MB)
+            ndk { abiFilters += "arm64-v8a" }
+        }
+    }
+
     buildTypes {
         val isRelease = System.getenv("RELEASE")?.toBoolean() ?: false
         val hasReleaseSigning = System.getenv("SIGNING_STORE_PASSWORD")?.isNotEmpty() == true
@@ -97,6 +114,10 @@ android {
     }
 
     androidComponents {
+        // Flavor suffix + debug suffix would give ".nnapi.qnn"; keep nnapiDebug as plain ".nnapi"
+        onVariants(selector().withFlavor("npu" to "nnapi").withBuildType("debug")) {
+            it.applicationId.set("com.meowarex.rlmobile.nnapi")
+        }
         onVariants(selector().withBuildType("release")) {
             it.packaging.resources.excludes.apply {
                 // Debug metadata
@@ -239,7 +260,8 @@ dependencies {
     implementation(libs.compose.shimmer)
     implementation(libs.libsu)
     implementation(libs.zip)
-    implementation(libs.onnxruntime.android.qnn)
+    "qnnImplementation"(libs.onnxruntime.android.qnn)
+    "nnapiImplementation"(libs.onnxruntime.android)
 
     testImplementation("junit:junit:4.13.2")
 

@@ -1,6 +1,5 @@
 package com.meowarex.rlmobile.ui.screens.patchopts.components
 
-import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +28,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.meowarex.rlmobile.BuildConfig
 import com.meowarex.rlmobile.R
+import com.meowarex.rlmobile.karaoke.KaraokeBackend
+import com.meowarex.rlmobile.karaoke.KaraokeBackendKind
 import com.meowarex.rlmobile.karaoke.KaraokeLocalServer
+import com.meowarex.rlmobile.karaoke.KaraokeModelDownloader
+import com.meowarex.rlmobile.karaoke.KaraokeSettings
 import com.meowarex.rlmobile.karaoke.ModelCatalog
 import com.meowarex.rlmobile.ui.components.radiant.RadiantButton
 import com.meowarex.rlmobile.ui.components.radiant.RadiantButtonSize
@@ -67,16 +70,35 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
     var cacheEntries by remember { mutableIntStateOf(0) }
     var cacheMb by remember { mutableStateOf(0.0) }
 
-    var npuRunning by remember { mutableStateOf(false) }
-    var npuSummary by remember {
-        mutableStateOf("Ready · SoC ${Build.SOC_MODEL.ifBlank { Build.BOARD }}")
+    // Detection loads the ORT native library: done on IO in reloadState, never during composition
+    var backend by remember {
+        mutableStateOf(KaraokeBackend(KaraokeBackendKind.UNSUPPORTED, "", "", "Detecting NPU..."))
     }
+    var backendKnown by remember { mutableStateOf(false) }
+    val formatLabel = if (backend.kind == KaraokeBackendKind.NNAPI) "FP32 (NNAPI FP16 compute)" else "QNN A16W16"
+    var denoiseOn by remember { mutableStateOf(true) }
+
+    var npuRunning by remember { mutableStateOf(false) }
+    var npuSummary by remember { mutableStateOf("Detecting NPU...") }
 
     suspend fun reloadState() {
-        val kInst = withContext(Dispatchers.IO) { ModelCatalog.isModelInstalled(appContext, "karaoke") }
+        if (!backendKnown) {
+            val detected = withContext(Dispatchers.IO) { KaraokeBackend.current(appContext) }
+            backend = detected
+            backendKnown = true
+            npuSummary = if (detected.isSupported) {
+                "Ready · ${detected.vendor} ${detected.socModel} · ${detected.kind.label}"
+            } else {
+                "${detected.reason} · ${detected.vendor} ${detected.socModel}"
+            }
+        }
+        denoiseOn = withContext(Dispatchers.IO) { KaraokeSettings.isDenoiseEnabled(appContext) }
+        // On an unsupported device a model file still on disk counts as installed, so it can be deleted
+        fun presentOnDisk(mode: String) = !backend.isSupported && ModelCatalog.resolveModelFile(appContext, mode).length() > 1_000_000L
+        val kInst = withContext(Dispatchers.IO) { ModelCatalog.isModelInstalled(appContext, "karaoke") || presentOnDisk("karaoke") }
         val kLegacy = withContext(Dispatchers.IO) { ModelCatalog.hasLegacyFp32Model(appContext, "karaoke") }
         val kSize = withContext(Dispatchers.IO) { ModelCatalog.getModelSizeMb(appContext, "karaoke") }
-        val iInst = withContext(Dispatchers.IO) { ModelCatalog.isModelInstalled(appContext, "instrumental") }
+        val iInst = withContext(Dispatchers.IO) { ModelCatalog.isModelInstalled(appContext, "instrumental") || presentOnDisk("instrumental") }
         val iLegacy = withContext(Dispatchers.IO) { ModelCatalog.hasLegacyFp32Model(appContext, "instrumental") }
         val iSize = withContext(Dispatchers.IO) { ModelCatalog.getModelSizeMb(appContext, "instrumental") }
         val (entries, mb) = withContext(Dispatchers.IO) { KaraokeLocalServer.getCacheStats(appContext) }
@@ -120,7 +142,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    ModelCatalog.downloadModel(appContext, mode) { p ->
+                    KaraokeModelDownloader.downloadWithNotification(appContext, mode) { p ->
                         scope.launch { if (isInst) instProgress = p else karaProgress = p }
                     }
                 }
@@ -151,9 +173,10 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
             title = "Karaoke Model (KARA_2)",
             subtitle = when {
                 karaDownloading -> "Downloading ${(karaProgress * 100).toInt()}%..."
-                karaInstalled -> "Installed · $karaSizeMb MB"
+                !backend.isSupported && !karaInstalled -> backend.reason ?: "Unsupported SoC"
+                karaInstalled -> "Installed · $karaSizeMb MB · $formatLabel"
                 karaLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W16"
-                else -> "Not installed"
+                else -> "Not installed · $formatLabel"
             },
             buttonText = when {
                 karaDownloading -> "${(karaProgress * 100).toInt()}%"
@@ -161,7 +184,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                 else -> "Download"
             },
             danger = karaInstalled,
-            enabled = !karaDownloading,
+            enabled = !karaDownloading && (backend.isSupported || karaInstalled),
             onClick = { toggleModelDownload("karaoke", karaInstalled) },
         )
 
@@ -169,9 +192,10 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
             title = "Instrumental Model (Inst_HQ_3)",
             subtitle = when {
                 instDownloading -> "Downloading ${(instProgress * 100).toInt()}%..."
-                instInstalled -> "Installed · $instSizeMb MB"
+                !backend.isSupported && !instInstalled -> backend.reason ?: "Unsupported SoC"
+                instInstalled -> "Installed · $instSizeMb MB · $formatLabel"
                 instLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W16"
-                else -> "Not installed"
+                else -> "Not installed · $formatLabel"
             },
             buttonText = when {
                 instDownloading -> "${(instProgress * 100).toInt()}%"
@@ -179,20 +203,37 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                 else -> "Download"
             },
             danger = instInstalled,
-            enabled = !instDownloading,
+            enabled = !instDownloading && (backend.isSupported || instInstalled),
             onClick = { toggleModelDownload("instrumental", instInstalled) },
         )
 
         KaraokeControlRow(
-            title = "Hexagon NPU Benchmark",
+            title = "Stem Denoise",
+            subtitle = if (denoiseOn) {
+                "On · removes the model's hiss in quiet passages (2x NPU work, turns itself off if hops run late)"
+            } else {
+                "Off · faint static may be audible in quiet passages"
+            },
+            buttonText = if (denoiseOn) "On" else "Off",
+            danger = false,
+            enabled = backend.isSupported,
+            onClick = {
+                val next = !denoiseOn
+                KaraokeSettings.setDenoiseEnabled(appContext, next)
+                denoiseOn = next
+            },
+        )
+
+        KaraokeControlRow(
+            title = if (backend.kind == KaraokeBackendKind.NNAPI) "NNAPI NPU Benchmark" else "Hexagon NPU Benchmark",
             subtitle = npuSummary,
             buttonText = if (npuRunning) "..." else "Test NPU",
             danger = false,
-            enabled = !npuRunning,
+            enabled = !npuRunning && backend.isSupported,
             onClick = {
                 if (npuRunning) return@KaraokeControlRow
                 npuRunning = true
-                npuSummary = "Running QNN HTP benchmark..."
+                npuSummary = "Running ${backend.kind.label} benchmark..."
                 scope.launch {
                     try {
                         val reportStr = withContext(Dispatchers.IO) {
@@ -208,7 +249,12 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                                     if (o.optBoolean("loaded", false)) {
                                         val prov = o.optString("provider", "?")
                                         val ms = ((o.optDouble("chunkMs", 0.0) * 10.0).roundToInt() / 10.0)
-                                        parts.add("$m: $prov ${ms}ms")
+                                        val dn = o.optJSONObject("denoise")
+                                        val dnText = if (dn != null && dn.has("hopMs")) {
+                                            val hop = (dn.optDouble("hopMs") * 10.0).roundToInt() / 10.0
+                                            " · denoised hop ${hop}ms" + if (dn.optBoolean("realtime")) "" else " (too slow)"
+                                        } else ""
+                                        parts.add("$m: $prov ${ms}ms$dnText")
                                     } else {
                                         val err = o.optString("error", "init failed")
                                         parts.add("$m: $err")
@@ -217,7 +263,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                             }
                         }
                         npuSummary = if (parts.isEmpty()) {
-                            "FFT OK (install a model to test QNN NPU)"
+                            "FFT OK (install a model to test the NPU)"
                         } else {
                             parts.joinToString(" · ")
                         }

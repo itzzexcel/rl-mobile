@@ -23,6 +23,12 @@ class KaraokeRelayService : Service() {
         private const val TX_SEPARATE_PCM = Binder.FIRST_CALL_TRANSACTION + 1 // 2
         private const val TX_UNLOAD = Binder.FIRST_CALL_TRANSACTION + 2 // 3
         private const val TX_SEPARATE_HOP = Binder.FIRST_CALL_TRANSACTION + 3 // 4
+
+        // Real-time guard for denoise: a hop is 24576 frames (557 ms). If denoised hops keep taking more than
+        // 90% of that (e.g. a throttling NPU), denoise is switched off until the session is unloaded so playback
+        // never starves. Only quiet hops are denoised, so loud passages keep the single-pass cost anyway.
+        private const val HOP_BUDGET_MS = 24576 * 1000.0 / 44100.0 * 0.9
+        private const val SLOW_HOPS_BEFORE_FALLBACK = 3
     }
 
     private val sepLock = Any()
@@ -32,6 +38,9 @@ class KaraokeRelayService : Service() {
 
     @Volatile
     private var lastChunkMs = 0.0
+
+    private var denoiseAutoOff = false
+    private var slowDenoiseHops = 0
 
     private val binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -112,10 +121,14 @@ class KaraokeRelayService : Service() {
             mapped = shm.map(OsConstants.PROT_READ or OsConstants.PROT_WRITE, 0, byteCount)
             synchronized(sepLock) {
                 if (!ModelCatalog.isModelInstalled(applicationContext, mode)) {
-                    val msg = if (ModelCatalog.hasLegacyFp32Model(applicationContext, mode)) {
-                        "Outdated FP32 model — re-download QNN A16W16 in Manager"
-                    } else {
-                        "Model not installed ($mode)"
+                    // Automatic first-use download of the format this SoC needs; progress shows as a notification
+                    KaraokeModelDownloader.ensureInstalledAsync(applicationContext, mode)
+                    val backend = KaraokeBackend.current(applicationContext)
+                    val pct = KaraokeModelDownloader.progress(mode)
+                    val msg = when {
+                        !backend.isSupported -> backend.reason ?: "Unsupported SoC"
+                        pct != null -> "Downloading $mode model (${(pct * 100).toInt()}%)"
+                        else -> "Downloading $mode model..."
                     }
                     reply?.apply {
                         writeNoException()
@@ -125,7 +138,8 @@ class KaraokeRelayService : Service() {
                     return
                 }
 
-                if (!separator.ensureLoaded(applicationContext, mode)) {
+                val denoise = !denoiseAutoOff && KaraokeSettings.isDenoiseEnabled(applicationContext)
+                if (!separator.ensureLoaded(applicationContext, mode, denoise)) {
                     reply?.apply {
                         writeNoException()
                         writeInt(0)
@@ -158,9 +172,17 @@ class KaraokeRelayService : Service() {
                 sbIn.get(inShorts, 0, sampleCount)
 
                 val t0 = System.nanoTime()
-                val ok = separator.separateWindow(inShorts, frames, safeOutStart, outFrames, outShorts)
+                val ok = separator.separateWindow(inShorts, frames, safeOutStart, outFrames, outShorts, denoise)
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                 lastChunkMs = elapsedMs
+
+                if (denoise && requestedOutFrames > 0 && separator.lastHopDenoised) {
+                    slowDenoiseHops = if (elapsedMs > HOP_BUDGET_MS) slowDenoiseHops + 1 else 0
+                    if (slowDenoiseHops >= SLOW_HOPS_BEFORE_FALLBACK) {
+                        denoiseAutoOff = true
+                        Log.w(TAG, "Denoise off for this session: hops take ${"%.0f".format(elapsedMs)} ms (budget ${"%.0f".format(HOP_BUDGET_MS)} ms) on ${separator.activeProvider}")
+                    }
+                }
 
                 if (!ok) {
                     reply?.apply {
@@ -172,7 +194,7 @@ class KaraokeRelayService : Service() {
                 }
 
                 val tagOp = if (requestedOutFrames > 0) "TX_SEPARATE_HOP" else "TX_SEPARATE_PCM"
-                Log.i(TAG, "$tagOp mode=$mode win=$frames hop=$outFrames ms=${"%.1f".format(elapsedMs)} prov=${separator.activeProvider}")
+                Log.i(TAG, "$tagOp mode=$mode win=$frames hop=$outFrames ms=${"%.1f".format(elapsedMs)} prov=${separator.activeProvider} denoise=${denoise && separator.lastHopDenoised}")
 
                 mapped.position(0)
                 val sbOut = mapped.asShortBuffer()
@@ -205,6 +227,8 @@ class KaraokeRelayService : Service() {
             separator.close()
             inShorts = ShortArray(0)
             outShorts = ShortArray(0)
+            denoiseAutoOff = false
+            slowDenoiseHops = 0
         }
         System.gc()
         Log.i(TAG, "Unloaded Karaoke HTP NPU session and freed buffers")
