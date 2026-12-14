@@ -15,8 +15,12 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -38,19 +42,39 @@ import com.google.android.material.bottomsheet.BottomSheetDialog;
  * Self-contained native TIDAL BottomSheet quick menu matching RLMenu & RLSwitch
  * design.
  */
-public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWindowInsetsListener {
+public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWindowInsetsListener, Runnable {
     private static final String TAG = "RLKaraokeMenu";
 
     private static final int ACT_NOOP = 0;
     private static final int ACT_TOGGLE_ENABLED = 1;
-    private static final int ACT_SET_MODE = 2;
+    private static final int ACT_TOGGLE_MUTE = 2;
+    private static final int ACT_TOGGLE_SOLO = 3;
+    private static final int ACT_TICK = 4;
 
-    private static final String[] MODE_LABELS = { "KARA_2", "Inst HQ" };
+    // Moises-style 3-stem mixer rows, indexed by KaraokeBridge.STEM_*.
+    private static final int[] STEMS = { KaraokeBridge.STEM_LEAD, KaraokeBridge.STEM_BACKING,
+            KaraokeBridge.STEM_INST };
+    private static final String[] STEM_LABELS = { "Lead vocals", "Backing vocals", "Instrumental" };
+    private static final String[] STEM_ICONS = { "ic_objects_mic_large", "ic_human_person_2_large",
+            "ic_media_music_note_large" };
+
+    // Same accents as the desktop mixer: red mute, amber solo.
+    private static final int COLOR_MUTE = 0xFFEF4444;
+    private static final int COLOR_SOLO = 0xFFEAB308;
+    private static final int COLOR_SOLO_ROW = 0x1AEAB308;
+    private static final float DIM_ALPHA = 0.45f;
+
+    private static final long TICK_MS = 1000L;
 
     private static final KaraokeMenu INSETS = new KaraokeMenu(ACT_NOOP, 0);
+    private static final KaraokeMenu TICK = new KaraokeMenu(ACT_TICK, 0);
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private static BottomSheetDialog dialog;
     private static LinearLayout list;
+    private static TextView statusTv;
+    private static boolean shownStemsSupported;
+    private static boolean sliderDragging;
     private static long lastOpenMs;
 
     private final int action;
@@ -104,7 +128,9 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
             boolean addedTrackHeader = false;
             try {
                 Class<?> rlLyricsCls = Class.forName("radiant.RLLyrics");
-                Object trackObj = rlLyricsCls.getField("track").get(null);
+                java.lang.reflect.Field trackField = rlLyricsCls.getDeclaredField("track");
+                trackField.setAccessible(true);
+                Object trackObj = trackField.get(null);
                 if (trackObj != null) {
                     Class<?> trackCls = Class.forName("com.aspiro.wamp.model.Track");
                     Class<?> hdrCls = Class.forName(
@@ -163,6 +189,8 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         refresh();
         d.show();
         scroll.requestApplyInsets();
+        MAIN.removeCallbacks(TICK);
+        MAIN.postDelayed(TICK, TICK_MS);
     }
 
     private static View buildFallbackHeader(Context c, int bgColor) {
@@ -212,21 +240,26 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         Context c = l.getContext();
 
         boolean on = KaraokeBridge.isEnabled();
-        int modeIdx = "instrumental".equals(KaraokeBridge.getMode()) ? 1 : 0;
-        float vg = KaraokeBridge.getVocalGain();
-
-        String statusText;
-        if (!on) {
-            statusText = "Idle · 0 MB";
-        } else {
-            double ms = KaraokeBridge.getLastMs();
-            String msStr = ms > 0.0 ? (" · " + Math.round(ms) + " ms") : "";
-            statusText = KaraokeBridge.getLastProvider() + msStr;
-        }
+        boolean stemsOk = KaraokeBridge.isStemsSupported();
+        shownStemsSupported = stemsOk;
 
         l.addView(toggleRow(l, "ic_objects_mic_large", "Karaoke", on, ACT_TOGGLE_ENABLED));
-        l.addView(segmentedRow(l, "ic_media_music_note_large", MODE_LABELS, modeIdx, ACT_SET_MODE));
-        l.addView(vocalSliderRow(l, "ic_objects_mic_medium", vg));
+
+        boolean anySolo = false;
+        if (stemsOk) {
+            for (int i = 0; i < STEMS.length; i++) {
+                if (KaraokeBridge.isStemSolo(STEMS[i]))
+                    anySolo = true;
+            }
+        }
+        // Old Manager builds only split vocals / instrumental: expose just the lead level.
+        int rowCount = stemsOk ? STEMS.length : 1;
+        for (int i = 0; i < rowCount; i++) {
+            l.addView(stemRow(l, i, !stemsOk, anySolo));
+        }
+        if (!stemsOk) {
+            l.addView(hintRow(l, "Update Radiant Manager for backing/instrumental control"));
+        }
 
         View div = new View(c);
         div.setBackgroundColor(0x14FFFFFF);
@@ -235,7 +268,19 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         dlp.setMargins(dp(c, 16), dp(c, 4), dp(c, 16), dp(c, 4));
         l.addView(div, dlp);
 
-        l.addView(statusRow(l, "ic_music_note", "Hexagon NPU", statusText));
+        String npuLabel = KaraokeBridge.getLastProvider().startsWith("NNAPI") ? "NNAPI NPU" : "Hexagon NPU";
+        l.addView(statusRow(l, "ic_music_note", npuLabel, statusText()));
+    }
+
+    private static String statusText() {
+        if (!KaraokeBridge.isEnabled())
+            return "Idle · 0 MB";
+        if (KaraokeBridge.isStemsSupported() && KaraokeBridge.needsInstPass()
+                && !KaraokeBridge.isInstPassActive())
+            return "Inst · computing";
+        double ms = KaraokeBridge.getLastMs();
+        String msStr = ms > 0.0 ? (" · " + Math.round(ms) + " ms") : "";
+        return KaraokeBridge.getLastProvider() + msStr;
     }
 
     private static View row(ViewGroup parent, String iconName, CharSequence title, int textColor, int iconColor,
@@ -277,58 +322,38 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         return wrapEnd(parent, base, sw);
     }
 
-    // Matching RLMenu.syncRow segmented control
-    private static View segmentedRow(ViewGroup parent, String iconName, String[] labels, int selectedIdx, int action) {
+    /**
+     * One mixer row (92dp tall). Content column spans 72dp..(width - 12dp):
+     * on a 360dp screen that is 276dp = label (flex, ~152dp) + value 44dp +
+     * M 40dp + S 40dp on a 40dp header line, then a 40dp-tall slider line.
+     */
+    private static View stemRow(ViewGroup parent, int idx, boolean legacy, boolean anySolo) {
         Context c = parent.getContext();
-        View base = row(parent, iconName, "", 0xFFFFFFFF, 0xFFFFFFFF, ACT_NOOP);
+        int stem = STEMS[idx];
+        boolean muted = KaraokeBridge.isStemMuted(stem);
+        boolean solo = !legacy && KaraokeBridge.isStemSolo(stem);
+        boolean audible = !muted && (!anySolo || solo);
+        String label = legacy ? "Vocals" : STEM_LABELS[idx];
+
+        int h = dp(c, 92);
+        int touch = dp(c, 40);
+        View base = row(parent, STEM_ICONS[idx], "", 0xFFFFFFFF, solo ? COLOR_SOLO : 0xFFFFFFFF, ACT_NOOP);
+        if (!audible)
+            base.setAlpha(DIM_ALPHA);
         FrameLayout f = new FrameLayout(c);
-        ViewGroup.LayoutParams rp = base.getLayoutParams();
-        int h = rp != null && rp.height > 0 ? rp.height : dp(c, 56);
         f.addView(base, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
 
-        LinearLayout seg = new LinearLayout(c);
-        seg.setOrientation(LinearLayout.HORIZONTAL);
-        GradientDrawable track = new GradientDrawable();
-        track.setCornerRadius(dp(c, 10));
-        track.setColor(0x1FFFFFFF);
-        seg.setBackground(track);
-        int pad = dp(c, 3);
-        seg.setPadding(pad, pad, pad, pad);
-
-        for (int i = 0; i < labels.length; i++) {
-            TextView b = new TextView(c);
-            b.setText(labels[i]);
-            b.setGravity(Gravity.CENTER);
-            b.setTextSize(13f);
-            b.setTypeface(Typeface.DEFAULT_BOLD);
-            if (i == selectedIdx) {
-                GradientDrawable sel = new GradientDrawable();
-                sel.setCornerRadius(dp(c, 8));
-                sel.setColor(0xFFFFFFFF);
-                b.setBackground(sel);
-                b.setTextColor(0xFF000000);
-            } else {
-                b.setTextColor(0xB3FFFFFF);
-            }
-            b.setOnClickListener(new KaraokeMenu(action, i));
-            seg.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        if (solo) {
+            View hl = new View(c);
+            GradientDrawable hlBg = new GradientDrawable();
+            hlBg.setCornerRadius(dp(c, 12));
+            hlBg.setColor(COLOR_SOLO_ROW);
+            hl.setBackground(hlBg);
+            FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            hp.setMargins(dp(c, 8), dp(c, 2), dp(c, 8), dp(c, 2));
+            f.addView(hl, hp);
         }
-
-        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(c, 36), Gravity.CENTER_VERTICAL);
-        sp.setMarginStart(dp(c, 72));
-        sp.setMarginEnd(dp(c, 16));
-        f.addView(seg, sp);
-        f.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
-        return f;
-    }
-
-    private static View vocalSliderRow(ViewGroup parent, String iconName, float vocalGain) {
-        Context c = parent.getContext();
-        int h = dp(c, 68);
-        View base = row(parent, iconName, "", 0xFFFFFFFF, 0xFFFFFFFF, ACT_NOOP);
-        FrameLayout f = new FrameLayout(c);
-        f.addView(base, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
 
         LinearLayout col = new LinearLayout(c);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -338,23 +363,36 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView labelTv = new TextView(c);
-        labelTv.setText("Vocals");
+        labelTv.setText(label);
         labelTv.setTextColor(0xFFFFFFFF);
         labelTv.setTextSize(14f);
+        labelTv.setSingleLine(true);
+        labelTv.setEllipsize(TextUtils.TruncateAt.END);
+        if (solo)
+            labelTv.setTypeface(Typeface.DEFAULT_BOLD);
         headerRow.addView(labelTv, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        int pct = Math.max(0, Math.min(100, Math.round(vocalGain * 100f)));
+        int pct = Math.max(0, Math.min(100, Math.round(KaraokeBridge.getStemLevel(stem) * 100f)));
         TextView valTv = new TextView(c);
         valTv.setText(pct + "%");
         valTv.setTextColor(0xB3FFFFFF);
         valTv.setTextSize(13f);
         valTv.setTypeface(Typeface.DEFAULT_BOLD);
+        valTv.setSingleLine(true);
+        valTv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         headerRow.addView(valTv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                dp(c, 44), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        headerRow.addView(chip(c, "M", muted, COLOR_MUTE, ACT_TOGGLE_MUTE, stem,
+                (muted ? "Unmute " : "Mute ") + label), new LinearLayout.LayoutParams(touch, touch));
+        if (!legacy) {
+            headerRow.addView(chip(c, "S", solo, COLOR_SOLO, ACT_TOGGLE_SOLO, stem,
+                    (solo ? "Unsolo " : "Solo ") + label), new LinearLayout.LayoutParams(touch, touch));
+        }
 
         col.addView(headerRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, touch));
 
         SeekBar sb = new SeekBar(c);
         sb.setMax(100);
@@ -372,21 +410,68 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         sb.setThumbOffset(dp(c, 8));
         int hPad = dp(c, 8);
         sb.setPadding(hPad, 0, hPad, 0);
-        sb.setOnSeekBarChangeListener(new VocalSliderListener(valTv));
+        sb.setContentDescription(label + " level");
+        sb.setOnSeekBarChangeListener(new StemSliderListener(stem, valTv));
 
-        LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sbp.topMargin = dp(c, 4);
-        col.addView(sb, sbp);
+        col.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, touch));
+
+        if (!audible) {
+            labelTv.setAlpha(DIM_ALPHA);
+            valTv.setAlpha(DIM_ALPHA);
+            sb.setAlpha(DIM_ALPHA);
+        }
 
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_VERTICAL);
         sp.setMarginStart(dp(c, 72));
-        sp.setMarginEnd(dp(c, 16));
+        sp.setMarginEnd(dp(c, 12));
         f.addView(col, sp);
         f.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h));
         return f;
+    }
+
+    /** 40x40dp touch target with a 30dp rounded chip drawn inside it. */
+    private static View chip(Context c, String text, boolean active, int activeColor, int action, int stem,
+            String desc) {
+        TextView b = new TextView(c);
+        b.setText(text);
+        b.setGravity(Gravity.CENTER);
+        b.setTextSize(12f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setIncludeFontPadding(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(c, 8));
+        if (active) {
+            bg.setColor(activeColor);
+            b.setTextColor(0xFF0A0A0A);
+        } else {
+            bg.setColor(0x14FFFFFF);
+            bg.setStroke(Math.max(1, dp(c, 1)), 0x29FFFFFF);
+            b.setTextColor(0x99FFFFFF);
+        }
+        b.setBackground(new InsetDrawable(bg, dp(c, 5)));
+        b.setPadding(0, 0, 0, 0);
+        b.setSelected(active);
+        b.setContentDescription(desc);
+        b.setClickable(true);
+        b.setOnClickListener(new KaraokeMenu(action, stem));
+        return b;
+    }
+
+    private static View hintRow(ViewGroup parent, String text) {
+        Context c = parent.getContext();
+        TextView tv = new TextView(c);
+        tv.setText(text);
+        tv.setTextColor(0x80FFFFFF);
+        tv.setTextSize(12f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginStart(dp(c, 72));
+        lp.setMarginEnd(dp(c, 16));
+        lp.bottomMargin = dp(c, 8);
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private static View statusRow(ViewGroup parent, String iconName, String title, String val) {
@@ -396,6 +481,10 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         tv.setText(val);
         tv.setTextColor(0x99FFFFFF);
         tv.setTextSize(13f);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setMaxWidth(dp(c, 168));
+        statusTv = tv;
         return wrapEnd(parent, base, tv);
     }
 
@@ -423,13 +512,37 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
             case ACT_TOGGLE_ENABLED:
                 KaraokeBridge.toggle(c);
                 break;
-            case ACT_SET_MODE:
-                KaraokeBridge.setMode(c, arg == 1 ? "instrumental" : "karaoke");
+            case ACT_TOGGLE_MUTE:
+                KaraokeBridge.toggleStemMute(c, arg);
+                break;
+            case ACT_TOGGLE_SOLO:
+                KaraokeBridge.toggleStemSolo(c, arg);
                 break;
             default:
                 return;
         }
         refresh();
+    }
+
+    /** 1 Hz status ticker while the sheet is showing ("Inst · computing", provider, ms). */
+    @Override
+    public void run() {
+        if (action != ACT_TICK)
+            return;
+        BottomSheetDialog d = dialog;
+        if (d == null || !d.isShowing()) {
+            statusTv = null;
+            return;
+        }
+        if (KaraokeBridge.isStemsSupported() != shownStemsSupported && !sliderDragging) {
+            // Manager capabilities arrive asynchronously after bind: rebuild the mixer once.
+            refresh();
+        } else {
+            TextView tv = statusTv;
+            if (tv != null)
+                tv.setText(statusText());
+        }
+        MAIN.postDelayed(this, TICK_MS);
     }
 
     @Override
@@ -526,21 +639,26 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
         }
     }
 
-    private static final class VocalSliderListener implements SeekBar.OnSeekBarChangeListener {
+    private static final class StemSliderListener implements SeekBar.OnSeekBarChangeListener {
+        private final int stem;
         private final TextView valTv;
 
-        VocalSliderListener(TextView valTv) {
+        StemSliderListener(int stem, TextView valTv) {
+            this.stem = stem;
             this.valTv = valTv;
         }
 
         @Override
         public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
             valTv.setText(progress + "%");
-            KaraokeBridge.setVocalGain(seekBar.getContext(), progress / 100f);
+            if (fromUser) {
+                KaraokeBridge.setStemLevel(seekBar.getContext(), stem, progress / 100f);
+            }
         }
 
         @Override
         public void onStartTrackingTouch(SeekBar seekBar) {
+            sliderDragging = true;
             if (seekBar.getParent() != null) {
                 seekBar.getParent().requestDisallowInterceptTouchEvent(true);
             }
@@ -548,6 +666,7 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
 
         @Override
         public void onStopTrackingTouch(SeekBar seekBar) {
+            sliderDragging = false;
             if (seekBar.getParent() != null) {
                 seekBar.getParent().requestDisallowInterceptTouchEvent(false);
             }

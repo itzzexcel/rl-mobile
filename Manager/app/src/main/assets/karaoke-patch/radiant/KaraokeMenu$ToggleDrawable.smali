@@ -30,10 +30,10 @@
 .method constructor <init>(ZF)V
     .registers 5
 
-    .line 481
+    .line 594
     invoke-direct {p0}, Landroid/graphics/drawable/Drawable;-><init>()V
 
-    .line 478
+    .line 591
     new-instance v0, Landroid/graphics/Paint;
 
     const/4 v1, 0x1
@@ -42,17 +42,17 @@
 
     iput-object v0, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
-    .line 479
+    .line 592
     new-instance v0, Landroid/graphics/RectF;
 
     invoke-direct {v0}, Landroid/graphics/RectF;-><init>()V
 
     iput-object v0, p0, Lradiant/KaraokeMenu$ToggleDrawable;->rect:Landroid/graphics/RectF;
 
-    .line 482
+    .line 595
     iput-boolean p1, p0, Lradiant/KaraokeMenu$ToggleDrawable;->on:Z
 
-    .line 483
+    .line 596
     const/high16 p1, 0x42200000    # 40.0f
 
     mul-float/2addr p1, p2
@@ -63,7 +63,7 @@
 
     iput p1, p0, Lradiant/KaraokeMenu$ToggleDrawable;->w:I
 
-    .line 484
+    .line 597
     const/high16 p1, 0x41c00000    # 24.0f
 
     mul-float/2addr p2, p1
@@ -74,7 +74,7 @@
 
     iput p1, p0, Lradiant/KaraokeMenu$ToggleDrawable;->h:I
 
-    .line 485
+    .line 598
     return-void
 .end method
 
@@ -83,31 +83,31 @@
 .method public draw(Landroid/graphics/Canvas;)V
     .registers 11
 
-    .line 489
+    .line 602
     invoke-virtual {p0}, Lradiant/KaraokeMenu$ToggleDrawable;->getBounds()Landroid/graphics/Rect;
 
     move-result-object v0
 
-    .line 490
+    .line 603
     invoke-virtual {v0}, Landroid/graphics/Rect;->width()I
 
     move-result v1
 
     int-to-float v1, v1
 
-    .line 491
+    .line 604
     invoke-virtual {v0}, Landroid/graphics/Rect;->height()I
 
     move-result v2
 
     int-to-float v2, v2
 
-    .line 492
+    .line 605
     const/high16 v3, 0x40000000    # 2.0f
 
     div-float v3, v2, v3
 
-    .line 493
+    .line 606
     iget-object v4, p0, Lradiant/KaraokeMenu$ToggleDrawable;->rect:Landroid/graphics/RectF;
 
     iget v5, v0, Landroid/graphics/Rect;->left:I
@@ -132,7 +132,7 @@
 
     invoke-virtual {v4, v5, v6, v7, v8}, Landroid/graphics/RectF;->set(FFFF)V
 
-    .line 494
+    .line 607
     iget-object v4, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
     iget-boolean v5, p0, Lradiant/KaraokeMenu$ToggleDrawable;->on:Z
@@ -151,7 +151,7 @@
     :goto_31
     invoke-virtual {v4, v5}, Landroid/graphics/Paint;->setColor(I)V
 
-    .line 495
+    .line 608
     iget-object v4, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
     iget-boolean v5, p0, Lradiant/KaraokeMenu$ToggleDrawable;->on:Z
@@ -170,22 +170,22 @@
     :goto_40
     invoke-virtual {v4, v5}, Landroid/graphics/Paint;->setAlpha(I)V
 
-    .line 496
+    .line 609
     iget-object v4, p0, Lradiant/KaraokeMenu$ToggleDrawable;->rect:Landroid/graphics/RectF;
 
     iget-object v5, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
     invoke-virtual {p1, v4, v3, v3, v5}, Landroid/graphics/Canvas;->drawRoundRect(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V
 
-    .line 497
+    .line 610
     const v4, 0x3e19999a    # 0.15f
 
     mul-float/2addr v2, v4
 
-    .line 498
+    .line 611
     sub-float v2, v3, v2
 
-    .line 499
+    .line 612
     iget-boolean v4, p0, Lradiant/KaraokeMenu$ToggleDrawable;->on:Z
 
     if-eqz v4, :cond_5a
@@ -207,7 +207,7 @@
 
     add-float v4, v1, v3
 
-    .line 500
+    .line 613
     :goto_5f
     iget-object v1, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
@@ -220,7 +220,7 @@
     :cond_67
     invoke-virtual {v1, v6}, Landroid/graphics/Paint;->setColor(I)V
 
-    .line 501
+    .line 614
     iget-object v1, p0, Lradiant/KaraokeMenu$ToggleDrawable;->paint:Landroid/graphics/Paint;
 
     iget-boolean v5, p0, Lradiant/KaraokeMenu$ToggleDrawable;->on:Z
@@ -235,7 +235,7 @@
     :goto_73
     invoke-virtual {v1, v7}, Landroid/graphics/Paint;->setAlpha(I)V
 
-    .line 502
+    .line 615
     iget v0, v0, Landroid/graphics/Rect;->top:I
 
     int-to-float v0, v0
@@ -246,14 +246,14 @@
 
     invoke-virtual {p1, v4, v0, v2, v1}, Landroid/graphics/Canvas;->drawCircle(FFFLandroid/graphics/Paint;)V
 
-    .line 503
+    .line 616
     return-void
 .end method
 
 .method public getIntrinsicHeight()I
     .registers 2
 
-    .line 512
+    .line 625
     iget v0, p0, Lradiant/KaraokeMenu$ToggleDrawable;->h:I
 
     return v0
@@ -262,7 +262,7 @@
 .method public getIntrinsicWidth()I
     .registers 2
 
-    .line 507
+    .line 620
     iget v0, p0, Lradiant/KaraokeMenu$ToggleDrawable;->w:I
 
     return v0
@@ -271,7 +271,7 @@
 .method public getOpacity()I
     .registers 2
 
-    .line 525
+    .line 638
     const/4 v0, -0x3
 
     return v0
@@ -280,13 +280,13 @@
 .method public setAlpha(I)V
     .registers 2
 
-    .line 517
+    .line 630
     return-void
 .end method
 
 .method public setColorFilter(Landroid/graphics/ColorFilter;)V
     .registers 2
 
-    .line 521
+    .line 634
     return-void
 .end method

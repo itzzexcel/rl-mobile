@@ -24,6 +24,7 @@ object ManifestPatcher {
     // Pebble & Karaoke bridges bind to the Manager
     private const val MANAGER_PACKAGE = "com.meowarex.rlmobile"
     private const val MANAGER_QNN_PACKAGE = "com.meowarex.rlmobile.qnn"
+    private const val MANAGER_NNAPI_PACKAGE = "com.meowarex.rlmobile.nnapi"
 
     fun patchManifest(
         manifestBytes: ByteArray,
@@ -96,6 +97,7 @@ object ManifestPatcher {
                                 private var hasWazePackage = false
                                 private var hasManagerPackage = false
                                 private var hasQnnManagerPackage = false
+                                private var hasNnapiManagerPackage = false
 
                                 override fun child(ns: String?, name: String): NodeVisitor {
                                     val visitor = super.child(ns, name)
@@ -117,6 +119,9 @@ object ManifestPatcher {
                                                 }
                                                 if (name == "name" && value == MANAGER_QNN_PACKAGE) {
                                                     hasQnnManagerPackage = true
+                                                }
+                                                if (name == "name" && value == MANAGER_NNAPI_PACKAGE) {
+                                                    hasNnapiManagerPackage = true
                                                 }
                                                 super.attr(ns, name, resourceId, type, value)
                                             }
@@ -159,6 +164,18 @@ object ManifestPatcher {
                                                 android.R.attr.name,
                                                 TYPE_STRING,
                                                 MANAGER_QNN_PACKAGE,
+                                            )
+                                            end()
+                                        }
+                                    }
+                                    if (!hasNnapiManagerPackage) {
+                                        super.child(null, "package").apply {
+                                            attr(
+                                                ANDROID_NAMESPACE,
+                                                "name",
+                                                android.R.attr.name,
+                                                TYPE_STRING,
+                                                MANAGER_NNAPI_PACKAGE,
                                             )
                                             end()
                                         }

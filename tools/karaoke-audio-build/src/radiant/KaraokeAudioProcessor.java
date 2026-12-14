@@ -7,13 +7,21 @@ import androidx.media3.common.audio.BaseAudioProcessor;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.Iterator;
 import java.util.LinkedList;
 
 /**
  * Unobfuscated Media3 BaseAudioProcessor hook for TIDAL ExoPlayer.
- * Maintains a passive 5.92s STFT context ring buffer and processes short 557 ms
- * sliding-window hops over Android Binder + SharedMemory to Hexagon HTP NPU,
- * preserving exact 1:1 input-to-output frame conservation across ON/OFF toggles.
+ *
+ * Keeps a dry PCM history ring and, every 2.04 s hop, sends a 5.92 s STFT context window over
+ * Android Binder + SharedMemory to the Hexagon HTP NPU. The relay returns K (instrumental +
+ * backing vocals) and, only while the backing and instrumental gains differ, I (instrumental).
+ * Output is the 3-stem mix gL*(O-K) + gB*(K-I) + gI*I with exact 1:1 input-to-output frame
+ * conservation across ON/OFF toggles, flushes and end of stream.
+ *
+ * Scheduling: output lags input by about two hops plus the lookahead, so hop k+1 is separated
+ * while hop k plays and the playback thread does not wait for the NPU in steady state.
  */
 public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private static final String TAG = "RLKaraokeAudio";
@@ -25,60 +33,129 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private static final int ENCODING_PCM_32BIT_MEDIA3 = 22;
     private static final int ENCODING_PCM_32BIT_LEGACY = 805306368;
 
+    /** Model context window (frames), fixed by the MDX-Net export. */
     private static final int WINDOW_FRAMES = 261120;
     private static final int WINDOW_BYTES = WINDOW_FRAMES * 4;
-    private static final int HOP_FRAMES = 24576;
-    private static final int HOP_BYTES = HOP_FRAMES * 4;
-    private static final int LOOKAHEAD_FRAMES = 2048;
+    /** Output frames per NPU call: 2.04 s at 44.1 kHz, a multiple of the 1024-frame STFT hop. */
+    private static final int HOP_FRAMES = 90112;
+    /** Future context after each hop's output slice (0.37 s). */
+    private static final int LOOKAHEAD_FRAMES = 16384;
     private static final int XFADE_FRAMES = 512;
     private static final int XFADE_BYTES = XFADE_FRAMES * 4;
     private static final int DISPATCH_SLICE_FRAMES = HOP_FRAMES + XFADE_FRAMES;
     private static final int DISPATCH_SLICE_BYTES = DISPATCH_SLICE_FRAMES * 4;
     private static final int DISPATCH_OUT_START = WINDOW_FRAMES - LOOKAHEAD_FRAMES - DISPATCH_SLICE_FRAMES;
+    /** Input needed past a hop's first output frame before that hop can be dispatched. */
+    private static final int DISPATCH_LEAD_FRAMES = DISPATCH_SLICE_FRAMES + LOOKAHEAD_FRAMES;
+    /**
+     * Output starts once two hops are dispatched, so the steady-state lag is just under
+     * PRIME_HOPS * HOP + XFADE + LOOKAHEAD = 197120 frames (4.47 s).
+     */
+    private static final int PRIME_HOPS = 2;
+    /** Dry history ring. Must hold the lag plus one input buffer (lag < 197120 frames). */
+    private static final int RING_FRAMES = 393216;
+    private static final int RING_BYTES = RING_FRAMES * 4;
     private static final int TOGGLE_XFADE_FRAMES = 1323;
-    private static final int MAX_BUFFERED_HOPS = 3;
+    /** Hops queued or running on the worker before dispatch applies backpressure. */
+    private static final int MAX_IN_FLIGHT = 2;
     private static final long WAIT_READY_TIMEOUT_MS = 1800L;
+    /** Total time end of stream may wait for in-flight hops plus the tail separation. */
+    private static final long EOS_WAIT_MS = 1500L;
+    private static final float GAIN_SMOOTH_SEC = 0.03f;
+    private static final float INST_RAMP_SEC = 0.05f;
+    private static final float GAIN_SNAP = 1e-4f;
+    private static final int POOL_MAX_WINDOWS = 3;
+    private static final int POOL_MAX_STEMS = 6;
 
-    private static final class PendingChunk {
+    /**
+     * One hop moving through pending -> worker -> ready -> playing. It owns its pooled arrays until
+     * it is released exactly once by whoever drops or finishes it.
+     */
+    private static final class Hop {
         final int generation;
-        final String mode;
-        final byte[] windowDryBytes;
-        final byte[] dryHopBytes;
+        /** Global frame index of the first output frame. */
+        final long startFrame;
+        /** Output frames this hop covers (HOP_FRAMES, or the end-of-stream tail length). */
+        final int frames;
+        /** Frames requested from the relay (frames + XFADE for regular hops). */
+        final int sliceFrames;
+        final int outStartInWindow;
+        final boolean needInst;
+        byte[] window;
+        /** K slice (sliceFrames), null when separation failed: the hop then plays dry. */
+        byte[] k;
+        /** I slice, null when the Inst pass did not run for this hop. */
+        byte[] inst;
 
-        PendingChunk(int generation, String mode, byte[] windowDryBytes, byte[] dryHopBytes) {
+        Hop(int generation, long startFrame, int frames, int sliceFrames, int outStartInWindow,
+            boolean needInst, byte[] window, byte[] k, byte[] inst) {
             this.generation = generation;
-            this.mode = mode;
-            this.windowDryBytes = windowDryBytes;
-            this.dryHopBytes = dryHopBytes;
+            this.startFrame = startFrame;
+            this.frames = frames;
+            this.sliceFrames = sliceFrames;
+            this.outStartInWindow = outStartInWindow;
+            this.needInst = needInst;
+            this.window = window;
+            this.k = k;
+            this.inst = inst;
+        }
+
+        long endFrame() {
+            return startFrame + frames;
         }
     }
 
-    private static final class ReadyChunk {
-        final int generation;
-        final byte[] dryBytes;
-        final byte[] instBytes;
+    /** Fixed-size byte[] recycler shared by the playback and worker threads. */
+    private static final class BufferPool {
+        private final int size;
+        private final int max;
+        private final ArrayDeque<byte[]> free = new ArrayDeque<byte[]>();
 
-        ReadyChunk(int generation, byte[] dryBytes, byte[] instBytes) {
-            this.generation = generation;
-            this.dryBytes = dryBytes;
-            this.instBytes = instBytes;
+        BufferPool(int size, int max) {
+            this.size = size;
+            this.max = max;
+        }
+
+        synchronized byte[] acquire() {
+            byte[] b = free.pollFirst();
+            return b != null ? b : new byte[size];
+        }
+
+        synchronized void release(byte[] b) {
+            if (b != null && b.length == size && free.size() < max) {
+                free.addFirst(b);
+            }
+        }
+
+        synchronized void clear() {
+            free.clear();
         }
     }
+
+    private final BufferPool windowPool = new BufferPool(WINDOW_BYTES, POOL_MAX_WINDOWS);
+    private final BufferPool stemPool = new BufferPool(DISPATCH_SLICE_BYTES, POOL_MAX_STEMS);
 
     private final Object queueLock = new Object();
-    private final LinkedList<PendingChunk> pendingQueue = new LinkedList<PendingChunk>();
-    private final LinkedList<ReadyChunk> readyQueue = new LinkedList<ReadyChunk>();
+    private final LinkedList<Hop> pendingQueue = new LinkedList<Hop>();
+    private final LinkedList<Hop> readyQueue = new LinkedList<Hop>();
     private volatile int generation = 0;
+    /** Hop the worker is separating right now (guarded by queueLock). */
+    private Hop busyHop = null;
 
     private boolean workerStarted = false;
-    private boolean workerBusy = false;
-    private byte[] workerPrevTail = new byte[XFADE_BYTES];
-    private int workerPrevTailGen = -1;
+    // Worker-thread-only crossfade state: the XFADE frames past the previous hop's end.
+    private final byte[] workerPrevTailK = new byte[XFADE_BYTES];
+    private final byte[] workerPrevTailI = new byte[XFADE_BYTES];
+    private long workerPrevEnd = -1L;
+    private int workerPrevGen = -1;
+    private boolean workerPrevHasI = false;
 
     private byte[] dryHistory = null;
     private long totalFramesIn = 0L;
     private long totalFramesOut = 0L;
     private long nextDispatchStartFrame = 0L;
+    /** Waiting for chunks that start before this frame already timed out once: go dry instead. */
+    private long noWaitBeforeFrame = Long.MIN_VALUE;
 
     private byte[] scratchPcm16 = new byte[16384];
     private byte[] mixSliceScratch = new byte[32768];
@@ -87,12 +164,24 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private boolean primed = false;
     private boolean wasEnabled = false;
     private int fadeInFramesDone = TOGGLE_XFADE_FRAMES;
-    private ReadyChunk activeOut = null;
-    private int activeOutOffset = 0;
+    private Hop activeOut = null;
+
+    // Mixer state (playback thread only).
+    private boolean gainsInit = false;
+    private float smLead = 1f;
+    private float smBacking = 1f;
+    private float smInst = 1f;
+    /** 0..1 availability of the Inst stem; ramps in when hops with I follow hops without. */
+    private float instAvail = 0f;
+    private float gainCoef = 1f;
+    private float instStep = 1f;
+    private int coefRate = -1;
 
     public KaraokeAudioProcessor() {
         // Zero background threads while Karaoke is OFF.
     }
+
+    // ------------------------------------------------------------------ worker
 
     private synchronized void ensureWorkerStarted() {
         if (workerStarted) {
@@ -102,56 +191,106 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                while (true) {
-                    PendingChunk task;
-                    synchronized (queueLock) {
-                        while (pendingQueue.isEmpty()) {
-                            try {
-                                queueLock.wait();
-                            } catch (InterruptedException e) {
-                                return;
-                            }
-                        }
-                        task = pendingQueue.pollFirst();
-                        workerBusy = (task != null);
-                        queueLock.notifyAll();
-                    }
-                    if (task == null || task.generation != generation) {
-                        synchronized (queueLock) {
-                            workerBusy = false;
-                            queueLock.notifyAll();
-                        }
-                        continue;
-                    }
-                    byte[] wetSlice = KaraokeBridge.separateHop(
-                            task.mode, task.windowDryBytes, DISPATCH_OUT_START, DISPATCH_SLICE_FRAMES);
-
-                    byte[] instHop;
-                    if (wetSlice != null && wetSlice.length >= DISPATCH_SLICE_BYTES) {
-                        instHop = new byte[HOP_BYTES];
-                        System.arraycopy(wetSlice, 0, instHop, 0, HOP_BYTES);
-                        if (workerPrevTailGen == task.generation) {
-                            crossfadeInPlace(workerPrevTail, instHop, XFADE_FRAMES);
-                        }
-                        System.arraycopy(wetSlice, HOP_BYTES, workerPrevTail, 0, XFADE_BYTES);
-                        workerPrevTailGen = task.generation;
-                    } else {
-                        instHop = task.dryHopBytes;
-                        workerPrevTailGen = -1;
-                    }
-
-                    synchronized (queueLock) {
-                        workerBusy = false;
-                        if (task.generation == generation && KaraokeBridge.isEnabled()) {
-                            readyQueue.addLast(new ReadyChunk(task.generation, task.dryHopBytes, instHop));
-                        }
-                        queueLock.notifyAll();
-                    }
-                }
+                workerLoop();
             }
         }, "Karaoke-HTP-Worker");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    private void workerLoop() {
+        while (true) {
+            Hop task;
+            synchronized (queueLock) {
+                while (pendingQueue.isEmpty()) {
+                    try {
+                        queueLock.wait();
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                task = pendingQueue.pollFirst();
+                busyHop = task;
+                queueLock.notifyAll();
+            }
+            if (task.generation != generation) {
+                releaseHop(task);
+                synchronized (queueLock) {
+                    busyHop = null;
+                    queueLock.notifyAll();
+                }
+                continue;
+            }
+
+            int mask;
+            try {
+                mask = KaraokeBridge.separateStems(task.window, WINDOW_BYTES, task.outStartInWindow,
+                        task.sliceFrames, task.needInst, task.k, task.inst);
+            } catch (Throwable t) {
+                // Never let the worker die with busyHop set: this hop just plays dry.
+                Log.w(TAG, "separateStems threw: " + t);
+                mask = 0;
+            }
+            windowPool.release(task.window);
+            task.window = null;
+            finishSeparatedHop(task, mask);
+
+            synchronized (queueLock) {
+                busyHop = null;
+                if (task.generation == generation && KaraokeBridge.isEnabled()) {
+                    readyQueue.addLast(task);
+                } else {
+                    releaseHop(task);
+                }
+                queueLock.notifyAll();
+            }
+        }
+    }
+
+    /** Worker thread: crossfades hop boundaries and keeps the next boundary's tail. */
+    private void finishSeparatedHop(Hop task, int mask) {
+        if ((mask & KaraokeBridge.STEMS_K) == 0) {
+            stemPool.release(task.k);
+            stemPool.release(task.inst);
+            task.k = null;
+            task.inst = null;
+            workerPrevGen = -1;
+            return;
+        }
+        boolean hasI = (mask & KaraokeBridge.STEMS_I) != 0 && task.inst != null;
+        if (!hasI && task.inst != null) {
+            stemPool.release(task.inst);
+            task.inst = null;
+        }
+        boolean contiguous = workerPrevGen == task.generation && workerPrevEnd == task.startFrame;
+        int xf = Math.min(XFADE_FRAMES, task.frames);
+        if (contiguous) {
+            crossfadeInPlace(workerPrevTailK, task.k, xf);
+            if (hasI && workerPrevHasI) {
+                crossfadeInPlace(workerPrevTailI, task.inst, xf);
+            }
+        }
+        if (task.sliceFrames >= task.frames + XFADE_FRAMES) {
+            System.arraycopy(task.k, task.frames * 4, workerPrevTailK, 0, XFADE_BYTES);
+            if (hasI) {
+                System.arraycopy(task.inst, task.frames * 4, workerPrevTailI, 0, XFADE_BYTES);
+            }
+            workerPrevGen = task.generation;
+            workerPrevEnd = task.endFrame();
+            workerPrevHasI = hasI;
+        } else {
+            workerPrevGen = -1;
+        }
+    }
+
+    private void releaseHop(Hop h) {
+        if (h == null) return;
+        windowPool.release(h.window);
+        stemPool.release(h.k);
+        stemPool.release(h.inst);
+        h.window = null;
+        h.k = null;
+        h.inst = null;
     }
 
     private static void crossfadeInPlace(byte[] prevTail, byte[] nextHead, int frames) {
@@ -174,13 +313,21 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         int rB = (srcB[offB + 2] & 0xFF) | (srcB[offB + 3] << 8);
         int l = Math.round(lA * weightA + lB * weightB);
         int r = Math.round(rA * weightA + rB * weightB);
-        if (l < -32768) l = -32768; else if (l > 32767) l = 32767;
-        if (r < -32768) r = -32768; else if (r > 32767) r = 32767;
-        dst[dstOff] = (byte) (l & 0xFF);
-        dst[dstOff + 1] = (byte) ((l >> 8) & 0xFF);
-        dst[dstOff + 2] = (byte) (r & 0xFF);
-        dst[dstOff + 3] = (byte) ((r >> 8) & 0xFF);
+        putSample(dst, dstOff, l);
+        putSample(dst, dstOff + 2, r);
     }
+
+    private static int sampleAt(byte[] b, int off) {
+        return (b[off] & 0xFF) | (b[off + 1] << 8);
+    }
+
+    private static void putSample(byte[] dst, int off, int v) {
+        if (v < -32768) v = -32768; else if (v > 32767) v = 32767;
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >> 8) & 0xFF);
+    }
+
+    // ------------------------------------------------------------------ Media3 hooks
 
     @Override
     public AudioFormat onConfigure(AudioFormat inputAudioFormat) throws UnhandledAudioFormatException {
@@ -234,110 +381,409 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             clearQueuesLocked();
             nextDispatchStartFrame = totalFramesOut;
             fadeInFramesDone = 0;
+            gainsInit = false;
         }
 
         if (pcm16Bytes > 0) {
             int offsetBytes = 0;
             while (offsetBytes < pcm16Bytes) {
-                long neededEnd = nextDispatchStartFrame + DISPATCH_SLICE_FRAMES + LOOKAHEAD_FRAMES;
+                long neededEnd = nextDispatchStartFrame + DISPATCH_LEAD_FRAMES;
                 long framesUntil = neededEnd - totalFramesIn;
-                int takeBytes;
-                if (framesUntil <= 0L) {
-                    takeBytes = 0;
-                } else {
-                    long maxBytes = framesUntil * 4L;
-                    takeBytes = (int) Math.min(maxBytes, (long) (pcm16Bytes - offsetBytes));
-                }
-                if (takeBytes > 0) {
+                if (framesUntil > 0L) {
+                    int takeBytes = (int) Math.min(framesUntil * 4L, (long) (pcm16Bytes - offsetBytes));
                     appendToHistory(scratchPcm16, offsetBytes, takeBytes);
                     totalFramesIn += (takeBytes / 4);
                     offsetBytes += takeBytes;
                 }
                 if (totalFramesIn >= neededEnd) {
-                    byte[] windowBytes = new byte[WINDOW_BYTES];
-                    readHistoryWindow(totalFramesIn - WINDOW_FRAMES, WINDOW_FRAMES, windowBytes, 0);
-                    byte[] dryHop = new byte[HOP_BYTES];
-                    System.arraycopy(windowBytes, DISPATCH_OUT_START * 4, dryHop, 0, HOP_BYTES);
-                    enqueueHopWithBackpressure(new PendingChunk(generation, KaraokeBridge.getMode(), windowBytes, dryHop));
-                    nextDispatchStartFrame += HOP_FRAMES;
+                    dispatchHop();
                 }
             }
         }
 
         if (!primed) {
-            int myGen = generation;
-            synchronized (queueLock) {
-                if (readyQueue.isEmpty() && (workerBusy || !pendingQueue.isEmpty()) && generation == myGen) {
-                    long deadline = System.currentTimeMillis() + WAIT_READY_TIMEOUT_MS;
-                    while (readyQueue.isEmpty() && generation == myGen && KaraokeBridge.isEnabled()) {
-                        long left = deadline - System.currentTimeMillis();
-                        if (left <= 0L) {
-                            break;
-                        }
-                        try {
-                            queueLock.wait(Math.min(20L, left));
-                        } catch (InterruptedException ignored) {
-                            break;
-                        }
-                    }
+            // Start output only once hop k+1 is already on its way, so later hops are computed
+            // while the previous one plays. Decoded input arrives fast, so priming only waits for
+            // the decoder plus hop 0's inference (bounded by WAIT_READY_TIMEOUT_MS in emitFrames).
+            if (nextDispatchStartFrame - totalFramesOut < (long) PRIME_HOPS * HOP_FRAMES) {
+                return;
+            }
+            primed = true;
+        }
+
+        if (pcm16Bytes > 0) {
+            int frames = pcm16Bytes / 4;
+            ByteBuffer out = replaceOutputBuffer(pcm16Bytes);
+            emitFrames(out, frames, System.currentTimeMillis() + WAIT_READY_TIMEOUT_MS, true);
+            out.flip();
+        }
+    }
+
+    /** Copies the window that ends at totalFramesIn and queues the hop that starts at nextDispatchStartFrame. */
+    private void dispatchHop() {
+        long start = nextDispatchStartFrame;
+        nextDispatchStartFrame += HOP_FRAMES;
+        if (!waitForDispatchSlot()) {
+            return; // worker far behind: this hop plays dry
+        }
+        byte[] window = windowPool.acquire();
+        readHistoryWindow(totalFramesIn - WINDOW_FRAMES, WINDOW_FRAMES, window, 0);
+        boolean needInst = KaraokeBridge.needsInstPass();
+        Hop hop = new Hop(generation, start, HOP_FRAMES, DISPATCH_SLICE_FRAMES, DISPATCH_OUT_START,
+                needInst, window, stemPool.acquire(), needInst ? stemPool.acquire() : null);
+        enqueueHop(hop);
+    }
+
+    /** Separates [nextDispatchStartFrame, totalFramesIn) with a window padded by LOOKAHEAD zero frames. */
+    private void dispatchTail() {
+        long start = nextDispatchStartFrame;
+        long rem = totalFramesIn - start;
+        if (rem <= 0L) {
+            return;
+        }
+        int frames = (int) Math.min(rem, (long) DISPATCH_LEAD_FRAMES);
+        nextDispatchStartFrame = start + frames;
+        byte[] window = windowPool.acquire();
+        int historyFrames = WINDOW_FRAMES - LOOKAHEAD_FRAMES;
+        readHistoryWindow(totalFramesIn - historyFrames, historyFrames, window, 0);
+        java.util.Arrays.fill(window, historyFrames * 4, WINDOW_BYTES, (byte) 0);
+        int outStart = historyFrames - frames;
+        boolean needInst = KaraokeBridge.needsInstPass();
+        byte[] kBuf = frames <= DISPATCH_SLICE_FRAMES ? stemPool.acquire() : new byte[frames * 4];
+        byte[] iBuf = needInst ? (frames <= DISPATCH_SLICE_FRAMES ? stemPool.acquire() : new byte[frames * 4]) : null;
+        Hop hop = new Hop(generation, start, frames, frames, outStart,
+                needInst, window, kBuf, iBuf);
+        enqueueHop(hop);
+    }
+
+    private boolean waitForDispatchSlot() {
+        int myGen = generation;
+        long deadline = System.currentTimeMillis() + WAIT_READY_TIMEOUT_MS;
+        synchronized (queueLock) {
+            while (pendingQueue.size() + (busyHop != null ? 1 : 0) >= MAX_IN_FLIGHT
+                    && generation == myGen && KaraokeBridge.isEnabled()) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0L) {
+                    Log.w(TAG, "NPU worker behind; hop at frame " + nextDispatchStartFrame + " plays dry");
+                    return false;
                 }
-                if (!readyQueue.isEmpty()) {
-                    primed = true;
+                try {
+                    queueLock.wait(Math.min(20L, left));
+                } catch (InterruptedException ignored) {
+                    return false;
                 }
             }
-            if (!primed) {
+            return generation == myGen && KaraokeBridge.isEnabled();
+        }
+    }
+
+    private void enqueueHop(Hop hop) {
+        synchronized (queueLock) {
+            if (hop.generation == generation && KaraokeBridge.isEnabled()) {
+                pendingQueue.addLast(hop);
+                queueLock.notifyAll();
+                return;
+            }
+        }
+        releaseHop(hop);
+    }
+
+    // ------------------------------------------------------------------ output
+
+    /**
+     * Writes exactly {@code frames} frames starting at totalFramesOut into {@code out}: the wet
+     * mix where a separated hop covers the position, the dry history elsewhere. Waits (bounded by
+     * {@code deadlineMs}) only for a hop that covers the position and is still being separated.
+     */
+    private void emitFrames(ByteBuffer out, int frames, long deadlineMs, boolean updateGains) {
+        if (updateGains) {
+            refreshGainTargets();
+        }
+        int left = frames;
+        while (left > 0) {
+            long p = totalFramesOut;
+            Hop chunk = chunkCovering(p, deadlineMs);
+            int n;
+            if (chunk == null) {
+                long until = dryUntil;
+                n = (int) Math.min((long) left, Math.max(1L, until - p));
+                emitDry(out, p, n);
+            } else {
+                int off = (int) (p - chunk.startFrame);
+                n = Math.min(chunk.frames - off, left);
+                if (chunk.k == null) {
+                    emitDry(out, p, n);
+                } else {
+                    emitMixed(out, p, chunk, off, n);
+                }
+                if (off + n >= chunk.frames) {
+                    if (activeOut == chunk) {
+                        activeOut = null;
+                    }
+                    releaseHop(chunk);
+                }
+            }
+            totalFramesOut += n;
+            left -= n;
+        }
+    }
+
+    /** Set by chunkCovering when it returns null: first frame that may have a wet chunk. */
+    private long dryUntil = Long.MAX_VALUE;
+
+    private Hop chunkCovering(long p, long deadlineMs) {
+        Hop a = activeOut;
+        if (a != null) {
+            if (a.generation == generation && p >= a.startFrame && p < a.endFrame()) {
+                return a;
+            }
+            activeOut = null;
+            releaseHop(a);
+        }
+        int myGen = generation;
+        synchronized (queueLock) {
+            while (true) {
+                while (!readyQueue.isEmpty()) {
+                    Hop h = readyQueue.peekFirst();
+                    if (h.generation != myGen || h.endFrame() <= p) {
+                        readyQueue.pollFirst();
+                        releaseHop(h);
+                        continue;
+                    }
+                    break;
+                }
+                Hop head = readyQueue.peekFirst();
+                if (head != null && head.startFrame <= p) {
+                    readyQueue.pollFirst();
+                    queueLock.notifyAll();
+                    activeOut = head;
+                    return head;
+                }
+                long nextWet = head != null ? head.startFrame : Long.MAX_VALUE;
+                Hop covering = null;
+                if (busyHop != null && busyHop.generation == myGen) {
+                    if (busyHop.startFrame <= p && p < busyHop.endFrame()) covering = busyHop;
+                    else if (busyHop.startFrame > p) nextWet = Math.min(nextWet, busyHop.startFrame);
+                }
+                for (Iterator<Hop> it = pendingQueue.iterator(); it.hasNext(); ) {
+                    Hop h = it.next();
+                    if (h.generation != myGen) continue;
+                    if (h.startFrame <= p && p < h.endFrame()) covering = h;
+                    else if (h.startFrame > p) nextWet = Math.min(nextWet, h.startFrame);
+                }
+                if (covering == null) {
+                    dryUntil = nextWet;
+                    return null;
+                }
+                long now = System.currentTimeMillis();
+                if (p < noWaitBeforeFrame || now >= deadlineMs || generation != myGen
+                        || !KaraokeBridge.isEnabled()) {
+                    if (now >= deadlineMs) {
+                        noWaitBeforeFrame = covering.endFrame();
+                        Log.w(TAG, "Hop at frame " + covering.startFrame + " not ready in time; playing dry");
+                    }
+                    dryUntil = Math.min(covering.endFrame(), nextWet);
+                    return null;
+                }
+                try {
+                    queueLock.wait(Math.min(20L, deadlineMs - now));
+                } catch (InterruptedException ignored) {
+                    dryUntil = covering.endFrame();
+                    return null;
+                }
+            }
+        }
+    }
+
+    private void emitDry(ByteBuffer out, long startFrame, int frames) {
+        int bytes = frames * 4;
+        ensureMixScratchCapacity(bytes);
+        readHistoryWindow(startFrame, frames, mixSliceScratch, 0);
+        out.put(mixSliceScratch, 0, bytes);
+    }
+
+    private void refreshGainTargets() {
+        int sr = inputAudioFormat != null && inputAudioFormat.sampleRate > 0 ? inputAudioFormat.sampleRate : 44100;
+        if (sr != coefRate) {
+            coefRate = sr;
+            gainCoef = (float) (1.0 - Math.exp(-1.0 / (GAIN_SMOOTH_SEC * sr)));
+            instStep = 1f / Math.max(1f, INST_RAMP_SEC * sr);
+        }
+        tgtLead = clamp01(KaraokeBridge.getEffectiveGain(KaraokeBridge.STEM_LEAD));
+        tgtBacking = clamp01(KaraokeBridge.getEffectiveGain(KaraokeBridge.STEM_BACKING));
+        tgtInst = clamp01(KaraokeBridge.getEffectiveGain(KaraokeBridge.STEM_INST));
+        if (!gainsInit) {
+            gainsInit = true;
+            smLead = tgtLead;
+            smBacking = tgtBacking;
+            smInst = tgtInst;
+        }
+    }
+
+    private float tgtLead = 0f;
+    private float tgtBacking = 1f;
+    private float tgtInst = 1f;
+
+    private static float clamp01(float v) {
+        if (v != v) return 0f;
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+
+    private boolean gainsSettled() {
+        return smLead == tgtLead && smBacking == tgtBacking && smInst == tgtInst;
+    }
+
+    /**
+     * out = gL*(O-K) + gB*(K-Ieff) + gI*Ieff with Ieff = K + a*(I-K), i.e.
+     * gL*O + (gB-gL)*K + (gI-gB)*Ieff. During the toggle-on fade each gain moves from 1 (dry).
+     */
+    private void emitMixed(ByteBuffer out, long p, Hop chunk, int off, int frames) {
+        int bytes = frames * 4;
+        ensureMixScratchCapacity(bytes);
+        byte[] k = chunk.k;
+        byte[] inst = chunk.inst;
+        int kOff = off * 4;
+        boolean hasI = inst != null;
+
+        if (fadeInFramesDone >= TOGGLE_XFADE_FRAMES && gainsSettled()
+                && (!hasI || instAvail >= 1f || smBacking == smInst)) {
+            if (!hasI) instAvail = 0f;
+            float gL = smLead, gB = smBacking, gI = smInst;
+            if (gL == 1f && gB == 1f && gI == 1f) {
+                emitDry(out, p, frames);
+                return;
+            }
+            if (gL == 0f && gB == 1f && gI == 1f) {
+                out.put(k, kOff, bytes);
+                return;
+            }
+            if (hasI && gL == 0f && gB == 0f && gI == 1f) {
+                out.put(inst, kOff, bytes);
                 return;
             }
         }
 
-        if (pcm16Bytes > 0) {
-            emitWetExactly(pcm16Bytes);
+        readHistoryWindow(p, frames, mixSliceScratch, 0);
+        float coef = gainCoef;
+        for (int f = 0; f < frames; f++) {
+            smLead = smooth(smLead, tgtLead, coef);
+            smBacking = smooth(smBacking, tgtBacking, coef);
+            smInst = smooth(smInst, tgtInst, coef);
+            if (hasI) {
+                if (instAvail < 1f) {
+                    instAvail = Math.min(1f, instAvail + instStep);
+                }
+            } else {
+                instAvail = 0f;
+            }
+            float gL = smLead, gB = smBacking, gI = smInst;
+            if (fadeInFramesDone < TOGGLE_XFADE_FRAMES) {
+                float ramp = (fadeInFramesDone + 0.5f) / (float) TOGGLE_XFADE_FRAMES;
+                fadeInFramesDone++;
+                gL = 1f + ramp * (gL - 1f);
+                gB = 1f + ramp * (gB - 1f);
+                gI = 1f + ramp * (gI - 1f);
+            }
+            int i = f * 4;
+            int ki = kOff + i;
+            float cO = gL;
+            float cK = gB - gL;
+            float cI = gI - gB;
+            for (int ch = 0; ch < 4; ch += 2) {
+                float o = sampleAt(mixSliceScratch, i + ch);
+                float kv = sampleAt(k, ki + ch);
+                float iv = kv;
+                if (hasI) {
+                    iv = kv + instAvail * (sampleAt(inst, ki + ch) - kv);
+                }
+                putSample(mixSliceScratch, i + ch, Math.round(cO * o + cK * kv + cI * iv));
+            }
         }
+        out.put(mixSliceScratch, 0, bytes);
+    }
+
+    private static float smooth(float cur, float target, float coef) {
+        if (cur == target) return cur;
+        float next = cur + (target - cur) * coef;
+        float d = target - next;
+        if (d < GAIN_SNAP && d > -GAIN_SNAP) return target;
+        return next;
+    }
+
+    /** Current wet mix for one frame without advancing the smoothers (toggle-off crossfade). */
+    private int wetSampleAt(Hop chunk, int frameInChunk, int ch, int dry) {
+        int idx = frameInChunk * 4 + ch;
+        float kv = sampleAt(chunk.k, idx);
+        float iv = kv;
+        if (chunk.inst != null) {
+            iv = kv + instAvail * (sampleAt(chunk.inst, idx) - kv);
+        }
+        float gL = smLead, gB = smBacking, gI = smInst;
+        if (fadeInFramesDone < TOGGLE_XFADE_FRAMES) {
+            float ramp = (fadeInFramesDone + 0.5f) / (float) TOGGLE_XFADE_FRAMES;
+            gL = 1f + ramp * (gL - 1f);
+            gB = 1f + ramp * (gB - 1f);
+            gI = 1f + ramp * (gI - 1f);
+        }
+        return Math.round(gL * dry + (gB - gL) * kv + (gI - gB) * iv);
     }
 
     private void drainWetToDryOnDisable(int newPcm16Bytes) {
-        ReadyChunk curActive = activeOut;
-        int curOff = activeOutOffset;
+        // Take the hop that covers the first backlog frame (if any) before the queues are cleared.
+        long p = totalFramesOut;
+        Hop cur = null;
+        if (activeOut != null && activeOut.k != null && p >= activeOut.startFrame && p < activeOut.endFrame()) {
+            cur = activeOut;
+            activeOut = null;
+        } else {
+            synchronized (queueLock) {
+                for (Iterator<Hop> it = readyQueue.iterator(); it.hasNext(); ) {
+                    Hop h = it.next();
+                    if (h.generation == generation && h.k != null && p >= h.startFrame && p < h.endFrame()) {
+                        it.remove();
+                        cur = h;
+                        break;
+                    }
+                }
+            }
+        }
         clearQueuesLocked();
 
-        if (newPcm16Bytes > 0) {
-            appendToHistory(scratchPcm16, 0, newPcm16Bytes);
-            totalFramesIn += (newPcm16Bytes / 4);
-        }
-
         long backlogFrames = totalFramesIn - totalFramesOut;
-        if (backlogFrames <= 0L) {
+        int newFrames = newPcm16Bytes / 4;
+        long outFrames = Math.max(0L, backlogFrames) + newFrames;
+        if (outFrames <= 0L) {
             totalFramesOut = totalFramesIn;
+            releaseHop(cur);
             return;
         }
-
-        int totalOutBytes = (int) (backlogFrames * 4L);
+        int totalOutBytes = (int) (outFrames * 4L);
         if (drainScratch == null || drainScratch.length < totalOutBytes) {
             drainScratch = new byte[totalOutBytes];
         }
-        readHistoryWindow(totalFramesOut, (int) backlogFrames, drainScratch, 0);
+        // Read the backlog before appending the new input so a large buffer cannot overwrite it.
+        int backlogBytes = (int) (Math.max(0L, backlogFrames) * 4L);
+        readHistoryWindow(totalFramesOut, backlogBytes / 4, drainScratch, 0);
+        if (newPcm16Bytes > 0) {
+            System.arraycopy(scratchPcm16, 0, drainScratch, backlogBytes, newFrames * 4);
+            appendToHistory(scratchPcm16, 0, newFrames * 4);
+            totalFramesIn += newFrames;
+        }
 
-        if (curActive != null && curOff < curActive.dryBytes.length) {
-            int availWetFrames = Math.min(TOGGLE_XFADE_FRAMES,
-                    Math.min((curActive.dryBytes.length - curOff) / 4, (int) backlogFrames));
-            float vocalGain = KaraokeBridge.getVocalGain();
+        if (cur != null) {
+            int off = (int) (p - cur.startFrame);
+            int availWetFrames = (int) Math.min((long) TOGGLE_XFADE_FRAMES,
+                    Math.min((long) (cur.frames - off), outFrames));
             for (int i = 0; i < availWetFrames; i++) {
                 float wetWeight = 1f - ((i + 0.5f) / (float) availWetFrames);
                 int idx = i * 4;
-                int cIdx = curOff + idx;
-                int wetL = wetSampleAt(curActive.dryBytes, curActive.instBytes, cIdx, vocalGain);
-                int wetR = wetSampleAt(curActive.dryBytes, curActive.instBytes, cIdx + 2, vocalGain);
-                int dryL = (drainScratch[idx] & 0xFF) | (drainScratch[idx + 1] << 8);
-                int dryR = (drainScratch[idx + 2] & 0xFF) | (drainScratch[idx + 3] << 8);
-                int l = Math.round(wetL * wetWeight + dryL * (1f - wetWeight));
-                int r = Math.round(wetR * wetWeight + dryR * (1f - wetWeight));
-                if (l < -32768) l = -32768; else if (l > 32767) l = 32767;
-                if (r < -32768) r = -32768; else if (r > 32767) r = 32767;
-                drainScratch[idx] = (byte) (l & 0xFF);
-                drainScratch[idx + 1] = (byte) ((l >> 8) & 0xFF);
-                drainScratch[idx + 2] = (byte) (r & 0xFF);
-                drainScratch[idx + 3] = (byte) ((r >> 8) & 0xFF);
+                for (int ch = 0; ch < 4; ch += 2) {
+                    int dry = sampleAt(drainScratch, idx + ch);
+                    int wet = wetSampleAt(cur, off + i, ch, dry);
+                    putSample(drainScratch, idx + ch, Math.round(wet * wetWeight + dry * (1f - wetWeight)));
+                }
             }
+            releaseHop(cur);
         }
 
         totalFramesOut = totalFramesIn;
@@ -346,152 +792,31 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         out.flip();
     }
 
-    private void enqueueHopWithBackpressure(PendingChunk task) {
-        int myGen = generation;
-        synchronized (queueLock) {
-            while ((pendingQueue.size() + readyQueue.size() + (workerBusy ? 1 : 0)) >= MAX_BUFFERED_HOPS
-                    && generation == myGen
-                    && KaraokeBridge.isEnabled()) {
-                try {
-                    queueLock.wait(20L);
-                } catch (InterruptedException ignored) {
-                    break;
-                }
-            }
-            if (generation == myGen && KaraokeBridge.isEnabled()) {
-                pendingQueue.addLast(task);
-                queueLock.notifyAll();
-            }
-        }
-    }
-
-    private ReadyChunk awaitNextReadyChunk(long timeoutMs) {
-        int myGen = generation;
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        synchronized (queueLock) {
-            while (generation == myGen) {
-                while (!readyQueue.isEmpty()) {
-                    ReadyChunk candidate = readyQueue.pollFirst();
-                    if (candidate != null && candidate.generation == myGen) {
-                        queueLock.notifyAll();
-                        return candidate;
-                    }
-                }
-                if (!KaraokeBridge.isEnabled()) {
-                    return null;
-                }
-                long left = deadline - System.currentTimeMillis();
-                if (left <= 0L) {
-                    return null;
-                }
-                try {
-                    queueLock.wait(Math.min(20L, left));
-                } catch (InterruptedException ignored) {
-                    return null;
-                }
-            }
-            return null;
-        }
-    }
-
-    private void emitWetExactly(int targetBytes) {
-        ByteBuffer out = replaceOutputBuffer(targetBytes);
-        float vocalGain = KaraokeBridge.getVocalGain();
-        int written = 0;
-
-        while (written < targetBytes) {
-            ReadyChunk chunk = activeOut;
-            if (chunk == null || chunk.generation != generation || activeOutOffset >= chunk.dryBytes.length) {
-                chunk = awaitNextReadyChunk(WAIT_READY_TIMEOUT_MS);
-                activeOut = chunk;
-                activeOutOffset = 0;
-            }
-            if (chunk == null) {
-                int fallbackBytes = targetBytes - written;
-                ensureMixScratchCapacity(fallbackBytes);
-                readHistoryWindow(totalFramesOut, fallbackBytes / 4, mixSliceScratch, 0);
-                out.put(mixSliceScratch, 0, fallbackBytes);
-                totalFramesOut += (fallbackBytes / 4);
-                written += fallbackBytes;
-                break;
-            }
-
-            int avail = chunk.dryBytes.length - activeOutOffset;
-            int take = Math.min(avail, targetBytes - written);
-            appendBlendedSlice(out, chunk.dryBytes, chunk.instBytes, activeOutOffset, take, vocalGain);
-            activeOutOffset += take;
-            totalFramesOut += (take / 4);
-            written += take;
-
-            if (activeOutOffset >= chunk.dryBytes.length) {
-                activeOut = null;
-                activeOutOffset = 0;
-            }
-        }
-
-        out.flip();
-    }
-
-    private static int wetSampleAt(byte[] dry, byte[] inst, int byteOff, float vocalGain) {
-        int d = (dry[byteOff] & 0xFF) | (dry[byteOff + 1] << 8);
-        if (inst == null || inst.length != dry.length || vocalGain >= 0.999f) {
-            return d;
-        }
-        int ins = (inst[byteOff] & 0xFF) | (inst[byteOff + 1] << 8);
-        if (vocalGain <= 0.001f) {
-            return ins;
-        }
-        return Math.round(ins + (d - ins) * vocalGain);
-    }
-
-    private void appendBlendedSlice(ByteBuffer out, byte[] dry, byte[] inst, int off, int len, float vocalGain) {
-        if (fadeInFramesDone >= TOGGLE_XFADE_FRAMES) {
-            if (inst == null || inst.length != dry.length || vocalGain >= 0.999f) {
-                out.put(dry, off, len);
-                return;
-            }
-            if (vocalGain <= 0.001f) {
-                out.put(inst, off, len);
-                return;
-            }
-        }
-        ensureMixScratchCapacity(len);
-        int frames = len / 4;
-        for (int f = 0; f < frames; f++) {
-            int i = f * 4;
-            int idx = off + i;
-            float effVocalGain = vocalGain;
-            if (fadeInFramesDone < TOGGLE_XFADE_FRAMES) {
-                float ramp = (fadeInFramesDone + 0.5f) / (float) TOGGLE_XFADE_FRAMES;
-                fadeInFramesDone++;
-                effVocalGain = 1f - ramp * (1f - vocalGain);
-            }
-            int l = wetSampleAt(dry, inst, idx, effVocalGain);
-            int r = wetSampleAt(dry, inst, idx + 2, effVocalGain);
-            if (l < -32768) l = -32768; else if (l > 32767) l = 32767;
-            if (r < -32768) r = -32768; else if (r > 32767) r = 32767;
-            mixSliceScratch[i] = (byte) (l & 0xFF);
-            mixSliceScratch[i + 1] = (byte) ((l >> 8) & 0xFF);
-            mixSliceScratch[i + 2] = (byte) (r & 0xFF);
-            mixSliceScratch[i + 3] = (byte) ((r >> 8) & 0xFF);
-        }
-        out.put(mixSliceScratch, 0, len);
-    }
-
     @Override
     public void onQueueEndOfStream() {
+        if (wasEnabled && !KaraokeBridge.isEnabled()) {
+            wasEnabled = false;
+            drainWetToDryOnDisable(0);
+            return;
+        }
         long remFrames = totalFramesIn - totalFramesOut;
         if (remFrames <= 0L) {
             return;
         }
         int remBytes = (int) (remFrames * 4L);
-        if (drainScratch == null || drainScratch.length < remBytes) {
-            drainScratch = new byte[remBytes];
-        }
-        readHistoryWindow(totalFramesOut, (int) remFrames, drainScratch, 0);
-        totalFramesOut = totalFramesIn;
         ByteBuffer out = replaceOutputBuffer(remBytes);
-        out.put(drainScratch, 0, remBytes);
+        if (wasEnabled) {
+            // Already-dispatched hops plus one separation of the tail, all within EOS_WAIT_MS;
+            // whatever is not back by then plays dry. Never fall back to dry wholesale: that would
+            // bring the vocals back for the last few seconds.
+            long deadline = System.currentTimeMillis() + EOS_WAIT_MS;
+            noWaitBeforeFrame = Long.MIN_VALUE;
+            dispatchTail();
+            emitFrames(out, (int) remFrames, deadline, true);
+        } else {
+            emitDry(out, totalFramesOut, (int) remFrames);
+            totalFramesOut = totalFramesIn;
+        }
         out.flip();
     }
 
@@ -510,47 +835,58 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         wasEnabled = false;
         dryHistory = null;
         drainScratch = null;
+        gainsInit = false;
+        windowPool.clear();
+        stemPool.clear();
     }
 
     private void clearQueuesLocked() {
         primed = false;
+        noWaitBeforeFrame = Long.MIN_VALUE;
+        instAvail = 0f;
+        Hop a = activeOut;
         activeOut = null;
-        activeOutOffset = 0;
+        releaseHop(a);
         synchronized (queueLock) {
             generation++;
+            for (Hop h : pendingQueue) releaseHop(h);
+            for (Hop h : readyQueue) releaseHop(h);
             pendingQueue.clear();
             readyQueue.clear();
             queueLock.notifyAll();
         }
     }
 
+    // ------------------------------------------------------------------ dry history ring
+
     private void appendToHistory(byte[] src, int off, int lenBytes) {
         if (lenBytes <= 0) return;
         if (dryHistory == null) {
-            dryHistory = new byte[WINDOW_BYTES];
+            dryHistory = new byte[RING_BYTES];
         }
         int srcPos = off;
         int left = lenBytes;
-        if (left >= WINDOW_BYTES) {
-            srcPos += (left - WINDOW_BYTES);
-            left = WINDOW_BYTES;
+        if (left >= RING_BYTES) {
+            srcPos += (left - RING_BYTES);
+            left = RING_BYTES;
         }
         long startByteGlobal = (totalFramesIn * 4L) + (srcPos - off);
-        int ringPos = (int) (startByteGlobal % WINDOW_BYTES);
-        int first = Math.min(left, WINDOW_BYTES - ringPos);
+        int ringPos = (int) (startByteGlobal % RING_BYTES);
+        int first = Math.min(left, RING_BYTES - ringPos);
         System.arraycopy(src, srcPos, dryHistory, ringPos, first);
         if (first < left) {
             System.arraycopy(src, srcPos + first, dryHistory, 0, left - first);
         }
     }
 
+    /** Frames before the stream start or older than the ring read as silence. */
     private void readHistoryWindow(long startFrame, int numFrames, byte[] dst, int dstOff) {
         int bytesNeeded = numFrames * 4;
         if (dryHistory == null || numFrames <= 0) {
             for (int i = 0; i < bytesNeeded; i++) dst[dstOff + i] = 0;
             return;
         }
-        long oldestValidFrame = Math.max(0L, totalFramesIn - WINDOW_FRAMES);
+        long oldestValidFrame = Math.max(0L, totalFramesIn - RING_FRAMES);
         int written = 0;
         if (startFrame < oldestValidFrame) {
             int padFrames = (int) Math.min(numFrames, oldestValidFrame - startFrame);
@@ -563,13 +899,15 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         if (numFrames <= 0) return;
 
         int ringBytes = numFrames * 4;
-        int ringPos = (int) ((startFrame * 4L) % WINDOW_BYTES);
-        int first = Math.min(ringBytes, WINDOW_BYTES - ringPos);
+        int ringPos = (int) ((startFrame * 4L) % RING_BYTES);
+        int first = Math.min(ringBytes, RING_BYTES - ringPos);
         System.arraycopy(dryHistory, ringPos, dst, dstOff + written, first);
         if (first < ringBytes) {
             System.arraycopy(dryHistory, 0, dst, dstOff + written + first, ringBytes - first);
         }
     }
+
+    // ------------------------------------------------------------------ input conversion
 
     private int convertInputToPcm16(ByteBuffer inputBuffer) {
         int remaining = inputBuffer.remaining();

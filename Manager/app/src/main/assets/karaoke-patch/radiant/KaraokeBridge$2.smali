@@ -32,7 +32,7 @@
         }
     .end annotation
 
-    .line 176
+    .line 404
     iput-object p1, p0, Lradiant/KaraokeBridge$2;->val$ctx:Landroid/content/Context;
 
     iput-object p2, p0, Lradiant/KaraokeBridge$2;->val$msg:Ljava/lang/String;
@@ -47,7 +47,7 @@
 .method public run()V
     .registers 4
 
-    .line 180
+    .line 408
     :try_start_0
     iget-object v0, p0, Lradiant/KaraokeBridge$2;->val$ctx:Landroid/content/Context;
 
@@ -65,13 +65,13 @@
 
     goto :goto_e
 
-    .line 181
+    .line 409
     :catchall_d
     move-exception v0
 
     :goto_e
     nop
 
-    .line 182
+    .line 410
     return-void
 .end method

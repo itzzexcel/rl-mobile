@@ -58,6 +58,18 @@ class QnnStemSeparator : Closeable {
          */
         private const val QUIET_DENOISE_DBFS = -35.0
 
+        /**
+         * HTP power votes (ORT QNN `htp_performance_mode` names). The vote is set per run through the run options
+         * `qnn.htp_perf_mode` / `qnn.htp_perf_mode_post_run`, so it can follow the hop budget without a session
+         * rebuild. Values measured on SM8735, see [KaraokeRelayEngine].
+         */
+        const val PERF_LEGACY = "sustained_high_performance" // 557 ms hops (old TIDAL patches): unchanged speed
+        const val PERF_RELAXED = "low_power_saver" // 2.04 s hops: lowest vote that keeps K+I+denoise well inside the hop
+        const val PERF_THROTTLED = "extreme_power_saver" // thermal status MODERATE or worse
+        const val PERF_IDLE = "low_power_saver" // vote left between runs so the HTP clocks drop while waiting
+        /** Session-level default, only used by a run without run options. */
+        private const val SESSION_PERF_MODE = PERF_LEGACY
+
         /** Debug override: `echo 2 > files/karaoke_denoise_batch` (1 or 2) to time the other layout. */
         private const val DENOISE_BATCH_OVERRIDE_FILE = "karaoke_denoise_batch"
 
@@ -126,6 +138,32 @@ class QnnStemSeparator : Closeable {
     private var olaInvNorm = FloatArray(0)
 
     private var inputFloatBuffer: FloatBuffer? = null
+    private var outputFloatBuffer: FloatBuffer? = null
+
+    // I/O tensors are created once per session over the direct buffers above and reused for every run; the output
+    // is pinned so ORT writes into [outputFloatBuffer] instead of returning a fresh 8-12 MB copy per call
+    private var inputTensor: OnnxTensor? = null
+    private var outputTensor: OnnxTensor? = null
+    private var inputMap: Map<String, OnnxTensor> = emptyMap()
+    private var pinnedOutputs: Map<String, OnnxTensor> = emptyMap()
+    private var pinOutputs = true
+
+    private var isQnnSession = false
+    private var runOptions: OrtSession.RunOptions? = null
+    private var runOptionsKey: String? = null
+
+    /** HTP vote while this separator runs (`qnn.htp_perf_mode`); null leaves the session default. QNN only. */
+    @Volatile
+    var runPerfMode: String? = PERF_LEGACY
+
+    /** HTP vote left after each run (`qnn.htp_perf_mode_post_run`); null keeps the run vote. QNN only. */
+    @Volatile
+    var postRunPerfMode: String? = PERF_IDLE
+
+    /** Model calls in the last separateWindow (0 for a silent hop, 2 when denoised). */
+    @Volatile
+    var lastRunCount: Int = 0
+        private set
     private var inputScratch = FloatArray(0)
     private var outputScratch = FloatArray(0)
     private var denoiseFxScratch = FloatArray(0) // f(x) while a batch-1 session runs f(-x)
@@ -198,9 +236,18 @@ class QnnStemSeparator : Closeable {
             inputName = session!!.inputNames.firstOrNull() ?: "input"
             outputName = session!!.outputNames.firstOrNull() ?: "output"
 
+            isQnnSession = backend.kind == KaraokeBackendKind.QNN_HTP
             allocateWorkspaceLocked(spec)
+            if (!createIoTensorsLocked(ortEnv, spec)) {
+                closeSessionLocked()
+                activeProvider = "Idle"
+                activeSpec = null
+                loadedMode = ""
+                lastLoadError = "Failed allocating tensors for '${spec.mode}'"
+                return false
+            }
             calibrateZeroBiasLocked(
-                ortEnv, created.first, spec,
+                created.first, spec,
                 isLegacyA16W8 = backend.kind == KaraokeBackendKind.QNN_HTP && modelFile.length() < 20_000_000L
             )
             Log.i(TAG, "Loaded MDX-NET '${spec.mode}' (${modelFile.length() / (1024 * 1024)} MB) on $activeProvider (${backend.vendor} ${backend.socModel}, shape=[$batch,4,${spec.dimF},${spec.dimT}], n_fft=${spec.nFft})")
@@ -298,7 +345,7 @@ class QnnStemSeparator : Closeable {
 
         val qdqHtpAutoOpts = mapOf(
             "backend_type" to "htp",
-            "htp_performance_mode" to "sustained_high_performance",
+            "htp_performance_mode" to SESSION_PERF_MODE,
             "htp_graph_finalization_optimization_mode" to "1",
             "vtcm_mb" to "8"
         )
@@ -308,7 +355,7 @@ class QnnStemSeparator : Closeable {
             if (detectedArch != null) {
                 put("htp_arch", detectedArch)
             }
-            put("htp_performance_mode", "sustained_high_performance")
+            put("htp_performance_mode", SESSION_PERF_MODE)
             put("htp_graph_finalization_optimization_mode", "1")
             put("vtcm_mb", "8")
         }
@@ -376,37 +423,67 @@ class QnnStemSeparator : Closeable {
         inputFloatBuffer = ByteBuffer.allocateDirect(loadedBatch * tensorLen * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
+        outputFloatBuffer = ByteBuffer.allocateDirect(loadedBatch * tensorLen * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+    }
+
+    /**
+     * Wraps the direct buffers in tensors once. ORT keeps a direct native-order buffer as the tensor's memory; if it
+     * ever copies instead, the tensor's own buffer (bufferRef) becomes the one written and read.
+     */
+    private fun createIoTensorsLocked(ortEnv: OrtEnvironment, spec: MdxModelSpec): Boolean {
+        val inBuf = inputFloatBuffer ?: return false
+        val outBuf = outputFloatBuffer ?: return false
+        val shape = longArrayOf(loadedBatch.toLong(), 4L, spec.dimF.toLong(), spec.dimT.toLong())
+        return try {
+            inBuf.clear()
+            outBuf.clear()
+            val inT = OnnxTensor.createTensor(ortEnv, inBuf, shape)
+            val outT = OnnxTensor.createTensor(ortEnv, outBuf, shape)
+            (inT.bufferRef.orElse(null) as? FloatBuffer)?.let { inputFloatBuffer = it }
+            (outT.bufferRef.orElse(null) as? FloatBuffer)?.let { outputFloatBuffer = it }
+            inputTensor = inT
+            outputTensor = outT
+            inputMap = mapOf(inputName to inT)
+            pinnedOutputs = mapOf(outputName to outT)
+            pinOutputs = true
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Tensor allocation failed for '${spec.mode}': ${t.message}", t)
+            false
+        }
+    }
+
+    private fun runOptionsLocked(): OrtSession.RunOptions {
+        val run = if (isQnnSession) runPerfMode else null
+        val post = if (isQnnSession) postRunPerfMode else null
+        val key = "$run|$post"
+        runOptions?.let { if (key == runOptionsKey) return it }
+        try { runOptions?.close() } catch (_: Throwable) {}
+        val ro = OrtSession.RunOptions()
+        if (run != null) ro.addRunConfigEntry("qnn.htp_perf_mode", run)
+        if (post != null) ro.addRunConfigEntry("qnn.htp_perf_mode_post_run", post)
+        runOptions = ro
+        runOptionsKey = key
+        return ro
     }
 
     private fun calibrateZeroBiasLocked(
-        ortEnv: OrtEnvironment,
         sess: OrtSession,
         spec: MdxModelSpec,
         isLegacyA16W8: Boolean
     ) {
         val tensorLen = 4 * spec.dimF * spec.dimT
-        val directBuf = inputFloatBuffer ?: return
-        val scratch = FloatArray(loadedBatch * tensorLen)
         try {
             inputScratch.fill(0f)
-            directBuf.clear()
-            directBuf.put(inputScratch)
-            directBuf.rewind()
-            val shape = longArrayOf(loadedBatch.toLong(), 4L, spec.dimF.toLong(), spec.dimT.toLong())
-            OnnxTensor.createTensor(ortEnv, directBuf, shape).use { inputTensor ->
-                sess.run(mapOf(inputName to inputTensor)).use { result ->
-                    val outVal = result.iterator().next().value as OnnxTensor
-                    val outFb = outVal.floatBuffer
-                    outFb.rewind()
-                    outFb.get(scratch, 0, scratch.size)
-                }
-            }
+            runModelLocked(sess, loadedBatch * tensorLen)
             var maxBias = 0f
             for (i in 0 until tensorLen) {
-                val av = abs(scratch[i])
+                val av = abs(outputScratch[i])
                 if (av > maxBias) maxBias = av
             }
-            zeroBiasScratch = if (isLegacyA16W8 && maxBias > 0.25f) scratch.copyOf(tensorLen) else FloatArray(0)
+            zeroBiasScratch = if (isLegacyA16W8 && maxBias > 0.25f) outputScratch.copyOf(tensorLen) else FloatArray(0)
             Log.i(TAG, "Calibrated QNN-HTP zero-bias for '${spec.mode}' (max=${"%.4f".format(maxBias)}, subtract=${zeroBiasScratch.isNotEmpty()})")
         } catch (t: Throwable) {
             zeroBiasScratch = FloatArray(0)
@@ -422,17 +499,29 @@ class QnnStemSeparator : Closeable {
         quietOnly: Boolean = true
     ): Boolean = separateWindow(stereoPcm16In, validFrames, 0, validFrames, instPcm16Out, denoise, quietOnly)
 
-    private fun runModelLocked(sess: OrtSession, ortEnv: OrtEnvironment, directBuf: FloatBuffer, shape: LongArray, count: Int) {
-        directBuf.clear()
-        directBuf.put(inputScratch, 0, count)
-        directBuf.rewind()
-        OnnxTensor.createTensor(ortEnv, directBuf, shape).use { inputTensor ->
-            sess.run(mapOf(inputName to inputTensor)).use { result ->
-                val outVal = result.iterator().next().value as OnnxTensor
-                val outFb = outVal.floatBuffer
-                outFb.rewind()
-                outFb.get(outputScratch, 0, count)
+    /** Runs the model on the first [count] floats of [inputScratch] into [outputScratch]. */
+    private fun runModelLocked(sess: OrtSession, count: Int) {
+        val inBuf = inputFloatBuffer ?: throw IllegalStateException("No input buffer")
+        val outBuf = outputFloatBuffer ?: throw IllegalStateException("No output buffer")
+        inBuf.clear()
+        inBuf.put(inputScratch, 0, count)
+        inBuf.rewind()
+        val ro = runOptionsLocked()
+        if (pinOutputs) {
+            try {
+                sess.run(inputMap, emptySet(), pinnedOutputs, ro).close()
+                outBuf.rewind()
+                outBuf.get(outputScratch, 0, count)
+                return
+            } catch (t: Throwable) {
+                pinOutputs = false
+                Log.w(TAG, "Pinned output run failed, using ORT-allocated outputs: ${t.message}")
             }
+        }
+        sess.run(inputMap, ro).use { result ->
+            val outFb = (result.iterator().next().value as OnnxTensor).floatBuffer
+            outFb.rewind()
+            outFb.get(outputScratch, 0, count)
         }
     }
 
@@ -492,11 +581,10 @@ class QnnStemSeparator : Closeable {
     ): Boolean = synchronized(lock) {
         val sess = session ?: return@synchronized false
         val spec = activeSpec ?: return@synchronized false
-        val ortEnv = env ?: return@synchronized false
+        lastRunCount = 0
         val left = dspL ?: return@synchronized false
         val right = dspR ?: return@synchronized false
         val exec = rightChannelExecutor ?: return@synchronized false
-        val directBuf = inputFloatBuffer ?: return@synchronized false
 
         val nSamples = (spec.dimT - 1) * spec.hopLength
         val halfFft = spec.nFft / 2
@@ -575,24 +663,26 @@ class QnnStemSeparator : Closeable {
         // bias) cancels; the stem is kept. The STFT is linear, so -x is the negated input tensor.
         val len = 4 * ftStride
         val batch = loadedBatch
-        val shape = longArrayOf(batch.toLong(), 4L, dimF.toLong(), dimT.toLong())
         if (batch == 2) {
             // Slot 1 holds -x (or zeros without denoise): one call computes f(x) and f(-x)
             if (useDenoise) for (i in 0 until len) inputScratch[len + i] = -inputScratch[i]
             else inputScratch.fill(0f, len, 2 * len)
-            runModelLocked(sess, ortEnv, directBuf, shape, 2 * len)
+            runModelLocked(sess, 2 * len)
+            lastRunCount = 1
             if (useDenoise) for (i in 0 until len) outputScratch[i] = 0.5f * (outputScratch[i] - outputScratch[len + i])
         } else if (useDenoise) {
             // Batch-1 session: f(-x) as a second call, staged in the upper half of the scratch arrays
-            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            runModelLocked(sess, len)
             if (denoiseFxScratch.size < len) denoiseFxScratch = FloatArray(len)
             val fx = denoiseFxScratch
             System.arraycopy(outputScratch, 0, fx, 0, len)
             for (i in 0 until len) inputScratch[i] = -inputScratch[i]
-            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            runModelLocked(sess, len)
+            lastRunCount = 2
             for (i in 0 until len) outputScratch[i] = 0.5f * (fx[i] - outputScratch[i])
         } else {
-            runModelLocked(sess, ortEnv, directBuf, shape, len)
+            runModelLocked(sess, len)
+            lastRunCount = 1
             if (zeroBiasScratch.size == len) {
                 for (i in 0 until len) {
                     outputScratch[i] -= zeroBiasScratch[i]
@@ -829,6 +919,15 @@ class QnnStemSeparator : Closeable {
     }
 
     private fun closeSessionLocked() {
+        try { inputTensor?.close() } catch (_: Throwable) {}
+        try { outputTensor?.close() } catch (_: Throwable) {}
+        try { runOptions?.close() } catch (_: Throwable) {}
+        inputTensor = null
+        outputTensor = null
+        inputMap = emptyMap()
+        pinnedOutputs = emptyMap()
+        runOptions = null
+        runOptionsKey = null
         try { session?.close() } catch (_: Throwable) {}
         session = null
         dspL = null
@@ -844,6 +943,7 @@ class QnnStemSeparator : Closeable {
         denoiseFxScratch = FloatArray(0)
         zeroBiasScratch = FloatArray(0)
         inputFloatBuffer = null
+        outputFloatBuffer = null
         loadedBatch = 1
     }
 

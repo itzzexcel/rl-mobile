@@ -236,7 +236,7 @@ val KARAOKE_NPU_PATCH_SPEC = PatchSpec(
     id = KARAOKE_NPU_PATCH_ID,
     order = 999,
     title = "Karaoke (Hexagon NPU)",
-    description = "Real-time on-device vocal removal via Qualcomm QNN-HTP NPU (KARA_2 & Inst_HQ_3), Media3 audio hook, and player quick menu.",
+    description = "Real-time 3-stem vocal mixer (Lead, Backing, Instrumental) on Snapdragon QNN-HTP or Exynos/Tensor NNAPI NPU, with Media3 audio hook and player quick menu.",
     defaultEnabled = true,
     category = PatchSpec.CATEGORY_PATCH,
 )
