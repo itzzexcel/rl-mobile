@@ -19,6 +19,7 @@ import cafe.adriel.voyager.core.model.screenModelScope
 import com.github.diamondminer88.zip.ZipReader
 import com.meowarex.rlmobile.BuildConfig
 import com.meowarex.rlmobile.R
+import com.meowarex.rlmobile.manager.BundledPatches
 import com.meowarex.rlmobile.manager.PatchManifestLoader
 import com.meowarex.rlmobile.manager.PathManager
 import com.meowarex.rlmobile.manager.PreferencesManager
@@ -53,6 +54,7 @@ class HomeModel(
     private val prefs: PreferencesManager,
     private val paths: PathManager,
     private val manifests: PatchManifestLoader,
+    private val bundled: BundledPatches,
 ) : ScreenModel {
 
     var state by mutableStateOf<HomeState>(HomeState.Loading)
@@ -352,17 +354,20 @@ class HomeModel(
 
     // check if an offline "Local Repatch" is possible
     private fun hasOfflineRepatchAssets(): Boolean {
+        bundled.info?.let { return paths.hasCachedTidalApk(it.tidalVersionCode) }
         val info = ReleaseInfoCache.load(paths, json) ?: return false
         return paths.hasCachedTidalApk(info.data.tidalVersionCode) &&
             paths.hasCachedSmaliPatches(info.data.patchesVersion)
     }
 
     private suspend fun fetchRemoteData(force: Boolean = false) {
+        bundled.info?.let {
+            remoteDataJson = it
+            return
+        }
+
         val release = try {
-            releases.getReleases(force).fold(
-                success = { it.latestWith(RLReleasesService.DATA_JSON) ?: return },
-                fail = { Log.w(BuildConfig.TAG, "Failed to fetch releases", it); return },
-            )
+            releases.getCompatibleRelease(force)
         } catch (t: Throwable) {
             Log.w(BuildConfig.TAG, "Failed to fetch remote data", t)
             return

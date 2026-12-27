@@ -26,6 +26,7 @@ mkdir -p "$OUT/classes"
 {
     find "$here/stubs" "$here/fake" "$here/src" -name '*.java'
     echo "$src/radiant/KaraokeAudioProcessor.java"
+    echo "$src/radiant/KaraokeResampler.java"
 } | while read -r f; do jpath "$f"; echo; done > "$OUT/sources.list"
 
 "$JAVA_HOME/bin/javac$exe" -nowarn -encoding UTF-8 --release 8 -d "$(jpath "$OUT/classes")" \

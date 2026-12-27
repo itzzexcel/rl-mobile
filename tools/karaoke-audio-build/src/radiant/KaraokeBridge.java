@@ -21,7 +21,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * On-demand Android Binder + SharedMemory bridge from patched TIDAL to
- * com.meowarex.rlmobile.qnn/.karaoke.KaraokeRelayService.
+ * the Manager's KaraokeRelayService.
  * Holds zero threads, zero sockets, and zero NPU memory while disabled.
  *
  * Stems: the relay returns K = KARA_2 output (instrumental + backing vocals) and, on request,
@@ -30,9 +30,13 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class KaraokeBridge {
     private static final String TAG = "RLKaraokeBridge";
-    private static final String MANAGER_QNN_PKG = "com.meowarex.rlmobile.qnn";
-    private static final String MANAGER_NNAPI_PKG = "com.meowarex.rlmobile.nnapi";
-    private static final String MANAGER_STD_PKG = "com.meowarex.rlmobile";
+    /** Tried in order: this fork's Manager, then its older package names. ManifestPatcher.kt declares them too. */
+    private static final String[] MANAGER_PKGS = {
+            "com.itzzexcel.rlmobile",
+            "com.meowarex.rlmobile.qnn",
+            "com.meowarex.rlmobile.nnapi",
+            "com.meowarex.rlmobile",
+    };
     private static final String RELAY_CLS = "com.meowarex.rlmobile.karaoke.KaraokeRelayService";
     private static final String DESCRIPTOR = "radiant.karaoke.IRelay";
 
@@ -431,27 +435,14 @@ public final class KaraokeBridge {
             }
             boundContext = app;
             boolean ok = false;
-            try {
-                Intent i1 = new Intent().setComponent(new ComponentName(MANAGER_QNN_PKG, RELAY_CLS));
-                ok = app.bindService(i1, CONN, Context.BIND_AUTO_CREATE);
-            } catch (Throwable t) {
-                Log.w(TAG, "Bind qnn failed: " + t.getMessage());
-            }
-            if (!ok) {
+            for (String pkg : MANAGER_PKGS) {
                 try {
-                    Intent i2 = new Intent().setComponent(new ComponentName(MANAGER_NNAPI_PKG, RELAY_CLS));
-                    ok = app.bindService(i2, CONN, Context.BIND_AUTO_CREATE);
+                    Intent intent = new Intent().setComponent(new ComponentName(pkg, RELAY_CLS));
+                    ok = app.bindService(intent, CONN, Context.BIND_AUTO_CREATE);
                 } catch (Throwable t) {
-                    Log.w(TAG, "Bind nnapi failed: " + t.getMessage());
+                    Log.w(TAG, "Bind " + pkg + " failed: " + t.getMessage());
                 }
-            }
-            if (!ok) {
-                try {
-                    Intent i3 = new Intent().setComponent(new ComponentName(MANAGER_STD_PKG, RELAY_CLS));
-                    ok = app.bindService(i3, CONN, Context.BIND_AUTO_CREATE);
-                } catch (Throwable t) {
-                    Log.w(TAG, "Bind std failed: " + t.getMessage());
-                }
+                if (ok) break;
             }
             bound = ok;
             if (!ok) {

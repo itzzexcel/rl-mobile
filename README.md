@@ -1,5 +1,12 @@
 # Radiant Lyrics Mobile
 
+> **This is a modified fork by itzzexcel.** Based on [Radiant Lyrics](https://radiant-lyrics.org) by meowarex
+> ([original repository](https://github.com/meowarex/rl-mobile)). It is not an official build, so please do not
+> report its problems to meowarex.
+>
+> It adds on-device karaoke for Snapdragon and other phones, the Beat Pulse player background, Nothing Mode and
+> Bluetooth seek. Download it from the [releases](https://github.com/itzzexcel/rl-mobile/releases/latest).
+
 A Manager app for Android that patches TIDAL to bring the Radiant Lyrics experience to mobile.
 
 ## What it does?

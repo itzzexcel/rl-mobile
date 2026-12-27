@@ -1,5 +1,6 @@
 package com.meowarex.rlmobile.ui.screens.patchopts
 
+import com.meowarex.rlmobile.nothing.NothingPhone
 import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Immutable
@@ -225,7 +226,88 @@ val AVRCP_SEEK_PATCH_SPEC = PatchSpec(
     id = AVRCP_SEEK_PATCH_ID,
     order = 998,
     title = "Bluetooth Fast Forward / Rewind",
-    description = "Exposes AVRCP Fast Forward & Rewind (±10s) on TIDAL's MediaSession for all seekable tracks (e.g. Nothing Headphone (1) paddle hold).",
+    description = "Exposes AVRCP Fast Forward & Rewind (±10s) on TIDAL's MediaSession for all seekable tracks. Nothing Headphone (1) paddle hold uses Nothing X instead, which needs notification access.",
+    defaultEnabled = true,
+    category = PatchSpec.CATEGORY_PATCH,
+)
+
+const val BEAT_PULSE_PATCH_ID = "beat-pulse"
+
+val BEAT_PULSE_PATCH_SPEC = PatchSpec(
+    id = BEAT_PULSE_PATCH_ID,
+    order = 997,
+    title = "Beat Pulse",
+    description = "The player background breathes with the beat of the song, in the style of Apple Music. Works with any player backdrop.",
+    defaultEnabled = true,
+    category = PatchSpec.CATEGORY_PATCH,
+    advancedOptions = listOf(
+        OptionSpec.Slider(
+            key = "strength",
+            title = "Strength",
+            description = "How far the background moves and lights up on each beat",
+            default = 100f,
+            min = 20f,
+            max = 200f,
+            steps = 17,
+            displayAsPercent = true,
+            token = "RL_BEAT_STRENGTH",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Slider(
+            key = "offset",
+            title = "Sync Offset",
+            description = "Bluetooth delay is already compensated when Android reports it. Use a negative value if beats still show too early, a positive one if they show too late.",
+            default = 0f,
+            min = -500f,
+            max = 500f,
+            steps = 39,
+            unit = "ms",
+            token = "RL_BEAT_OFFSET",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+    ),
+)
+
+const val NOTHING_MODE_PATCH_ID = "nothing-mode"
+const val NOTHING_TYPE_OPTION = "type"
+
+/** Only offered on phones with Nothing OS. */
+val NOTHING_MODE_PATCH_SPEC = PatchSpec(
+    id = NOTHING_MODE_PATCH_ID,
+    order = 997,
+    title = "Nothing Mode",
+    description = "Makes the player look like part of Nothing OS. Uses the typefaces that are already on your phone.",
+    defaultEnabled = true,
+    category = PatchSpec.CATEGORY_PATCH,
+    advancedOptions = listOf(
+        OptionSpec.Choice(
+            key = "background",
+            title = "Player Background",
+            description = "No dots is the plain moving cover. Accent also brings dots up where the music swells. Needs Beat Pulse.",
+            entries = listOf("No dots", "Accent", "White dots", "Coloured dots"),
+            values = listOf("0x0", "0x4", "0x1", "0x3"),
+            defaultIndex = 0,
+            inline = true,
+            token = "RL_BEAT_DOTS",
+        ),
+        OptionSpec.Toggle(
+            key = NOTHING_TYPE_OPTION,
+            title = "Nothing Typefaces",
+            description = "Geist for the title and artist, dot matrix for the times. Lyrics keep their own typeface.",
+            default = true,
+            inline = true,
+        ),
+    ),
+)
+
+const val NOTHING_REFRESH_PATCH_ID = "nothing-120hz"
+
+/** Only offered on phones with Nothing OS. */
+val NOTHING_REFRESH_PATCH_SPEC = PatchSpec(
+    id = NOTHING_REFRESH_PATCH_ID,
+    order = 997,
+    title = "Uncapped 120 Hz",
+    description = "Keeps TIDAL at your Nothing phone's fastest refresh rate while it is on screen. Uses more battery.",
     defaultEnabled = true,
     category = PatchSpec.CATEGORY_PATCH,
 )
@@ -243,6 +325,11 @@ val KARAOKE_NPU_PATCH_SPEC = PatchSpec(
 
 fun List<PatchSpec>.withLocalKaraokePatch(): List<PatchSpec> {
     var result = this
+    if (none { it.id == BEAT_PULSE_PATCH_ID }) result = result + BEAT_PULSE_PATCH_SPEC
+    if (NothingPhone.isNothing) {
+        if (none { it.id == NOTHING_MODE_PATCH_ID }) result = result + NOTHING_MODE_PATCH_SPEC
+        if (none { it.id == NOTHING_REFRESH_PATCH_ID }) result = result + NOTHING_REFRESH_PATCH_SPEC
+    }
     if (none { it.id == AVRCP_SEEK_PATCH_ID }) result = result + AVRCP_SEEK_PATCH_SPEC
     if (none { it.id == KARAOKE_NPU_PATCH_ID }) result = result + KARAOKE_NPU_PATCH_SPEC
     return result

@@ -10,6 +10,11 @@ import com.meowarex.rlmobile.patcher.steps.base.Step
 import com.meowarex.rlmobile.patcher.steps.download.CopyDependenciesStep
 import com.meowarex.rlmobile.patcher.steps.download.DownloadPatchesStep
 import com.meowarex.rlmobile.ui.screens.patchopts.AVRCP_SEEK_PATCH_ID
+import com.meowarex.rlmobile.ui.screens.patchopts.BEAT_PULSE_PATCH_ID
+import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_MODE_PATCH_ID
+import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_REFRESH_PATCH_ID
+import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_TYPE_OPTION
+import com.meowarex.rlmobile.ui.screens.patchopts.OptionSpec
 import com.meowarex.rlmobile.ui.screens.patchopts.KARAOKE_NPU_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.PatchManifest
 import com.meowarex.rlmobile.ui.screens.patchopts.PatchOptions
@@ -217,12 +222,59 @@ class SmaliPatchStep(
             container.log("Skipping disabled local patch: Karaoke (Hexagon NPU)")
         }
 
+        // Nothing phones only: these patches are missing from the list everywhere else
+        val nothingSpec = specs.firstOrNull { it.id == NOTHING_MODE_PATCH_ID }?.takeIf(options::isEnabled)
+        fun nothingOption(key: String) = nothingSpec?.advancedOptions.orEmpty()
+            .filterIsInstance<OptionSpec.Toggle>()
+            .any { it.key == key && options.isToggleOn(nothingSpec!!, it) }
+        val nothingPatches = buildSet {
+            if (nothingOption(NOTHING_TYPE_OPTION)) add("typography.patch")
+            if (specs.any { it.id == NOTHING_REFRESH_PATCH_ID && options.isEnabled(it) }) add("refresh.patch")
+        }
+        if (nothingPatches.isNotEmpty()) {
+            try {
+                val radiantDir = smaliDir.resolve("radiant").apply { mkdirs() }
+                for (name in context.assets.list("nothing-mode-patch/radiant").orEmpty()) {
+                    if (!name.endsWith(".smali")) continue
+                    context.assets.open("nothing-mode-patch/radiant/$name").use { input ->
+                        radiantDir.resolve(name).outputStream().use { input.copyTo(it) }
+                    }
+                }
+                loadBundledAssetPatches("nothing-mode-patch", patches, container, optional = true, only = nothingPatches)
+            } catch (t: Throwable) {
+                container.log("Skipping bundled Nothing patches (${t.message})")
+            }
+        }
+
+        // Bundle the local Beat Pulse patch when enabled
+        val beatPulseSpec = specs.firstOrNull { it.id == BEAT_PULSE_PATCH_ID }
+        if (beatPulseSpec == null || options.isEnabled(beatPulseSpec)) {
+            try {
+                val radiantDir = smaliDir.resolve("radiant").apply { mkdirs() }
+                for (name in context.assets.list("beat-pulse-patch/radiant").orEmpty()) {
+                    if (!name.endsWith(".smali")) continue
+                    context.assets.open("beat-pulse-patch/radiant/$name").use { input ->
+                        radiantDir.resolve(name).outputStream().use { input.copyTo(it) }
+                    }
+                }
+                loadBundledAssetPatches(
+                    "beat-pulse-patch", patches, container, optional = true,
+                    // Without Nothing Mode there is no value for its background
+                    substitutions = mapOf("__RL_BEAT_DOTS__" to "0x0") + substitutions,
+                )
+            } catch (t: Throwable) {
+                container.log("Skipping bundled Beat Pulse patch (${t.message})")
+            }
+        } else {
+            container.log("Skipping disabled local patch: Beat Pulse")
+        }
+
         // Bundle local Bluetooth AVRCP Fast Forward / Rewind MediaSession patch when enabled
         val avrcpSpec = specs.firstOrNull { it.id == AVRCP_SEEK_PATCH_ID }
         val avrcpEnabled = avrcpSpec == null || options.isEnabled(avrcpSpec)
         if (avrcpEnabled) {
             try {
-                loadBundledAssetPatches("avrcp-seek-patch", patches, container)
+                loadBundledAssetPatches("avrcp-seek-patch", patches, container, optional = true)
             } catch (t: Throwable) {
                 container.log("Skipping bundled AVRCP seek patch (${t.message})")
             }
@@ -295,11 +347,15 @@ class SmaliPatchStep(
 
         // Apply all the patches to smali files
         container.log("Applying smali patches to disassembled files")
-        for ((fullClassName, patch) in patches) {
+        for ((fullClassName, patch, optional) in patches) {
             container.log("Applying patch to class $fullClassName")
 
             val smaliFile = smaliDir.resolve("$fullClassName.smali")
             if (!smaliFile.exists()) {
+                if (optional) {
+                    container.log("Skipping optional patch: class $fullClassName is not in this TIDAL version")
+                    continue
+                }
                 throw FileNotFoundException("Target smali file $fullClassName.smali not found for patching!")
             }
 
@@ -311,6 +367,10 @@ class SmaliPatchStep(
                 try {
                     applyPatchFuzzy(source, patch)
                 } catch (fuzzy: Throwable) {
+                    if (optional) {
+                        container.log("Skipping optional patch: $fullClassName changed in this TIDAL version (${fuzzy.message})")
+                        continue
+                    }
                     throw Error("Failed to smali patch $fullClassName", fuzzy)
                 }
             }
@@ -436,13 +496,20 @@ class SmaliPatchStep(
         assetDir: String,
         patches: MutableList<LoadedPatch>,
         container: StepRunner,
+        optional: Boolean = false,
+        substitutions: Map<String, String> = emptyMap(),
+        only: Set<String>? = null,
     ) {
         for (patchName in context.assets.list(assetDir).orEmpty().sorted()) {
-            if (!patchName.endsWith(".patch")) continue
+            if (!patchName.endsWith(".patch") || only?.contains(patchName) == false) continue
             context.assets.open("$assetDir/$patchName").use { input ->
-                val patchText = input.bufferedReader().readText()
+                var patchText = input.bufferedReader().readText()
                     .replace("\r\n", "\n")
                     .trimEnd { it == '\n' }
+                for ((token, value) in substitutions) patchText = patchText.replace(token, value)
+                UNRESOLVED_TOKEN.find(patchText)?.let { match ->
+                    throw Error("Unresolved option placeholder ${match.value} in $patchName")
+                }
                 for (section in splitMultiTargetPatch(patchText.split('\n'))) {
                     val targetLine = section.first { it.startsWith("--- a/") }
                     val fullClassName = targetLine
@@ -453,6 +520,7 @@ class SmaliPatchStep(
                         LoadedPatch(
                             fullClassName = fullClassName,
                             patch = UnifiedDiffUtils.parseUnifiedDiff(section),
+                            optional = optional,
                         )
                     )
                     container.log("Loaded bundled patch ($assetDir/$patchName) for $fullClassName")
@@ -492,4 +560,6 @@ class SmaliPatchStep(
 private data class LoadedPatch(
     val fullClassName: String,
     val patch: Patch<String>,
+    /** Skipped with a log line instead of failing the whole run when its target changed. */
+    val optional: Boolean = false,
 )

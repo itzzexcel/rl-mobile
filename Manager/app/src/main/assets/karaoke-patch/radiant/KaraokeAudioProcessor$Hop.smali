@@ -29,6 +29,8 @@
 
 .field final outStartInWindow:I
 
+.field final rate:I
+
 .field final sliceFrames:I
 
 .field final startFrame:J
@@ -37,40 +39,43 @@
 
 
 # direct methods
-.method constructor <init>(IJIIIZ[B[B[B)V
-    .registers 11
+.method constructor <init>(IIJIIIZ[B[B[B)V
+    .registers 12
 
-    .line 92
+    .line 88
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
-    .line 93
+    .line 89
     iput p1, p0, Lradiant/KaraokeAudioProcessor$Hop;->generation:I
 
+    .line 90
+    iput p2, p0, Lradiant/KaraokeAudioProcessor$Hop;->rate:I
+
+    .line 91
+    iput-wide p3, p0, Lradiant/KaraokeAudioProcessor$Hop;->startFrame:J
+
+    .line 92
+    iput p5, p0, Lradiant/KaraokeAudioProcessor$Hop;->frames:I
+
+    .line 93
+    iput p6, p0, Lradiant/KaraokeAudioProcessor$Hop;->sliceFrames:I
+
     .line 94
-    iput-wide p2, p0, Lradiant/KaraokeAudioProcessor$Hop;->startFrame:J
+    iput p7, p0, Lradiant/KaraokeAudioProcessor$Hop;->outStartInWindow:I
 
     .line 95
-    iput p4, p0, Lradiant/KaraokeAudioProcessor$Hop;->frames:I
+    iput-boolean p8, p0, Lradiant/KaraokeAudioProcessor$Hop;->needInst:Z
 
     .line 96
-    iput p5, p0, Lradiant/KaraokeAudioProcessor$Hop;->sliceFrames:I
+    iput-object p9, p0, Lradiant/KaraokeAudioProcessor$Hop;->window:[B
 
     .line 97
-    iput p6, p0, Lradiant/KaraokeAudioProcessor$Hop;->outStartInWindow:I
+    iput-object p10, p0, Lradiant/KaraokeAudioProcessor$Hop;->k:[B
 
     .line 98
-    iput-boolean p7, p0, Lradiant/KaraokeAudioProcessor$Hop;->needInst:Z
+    iput-object p11, p0, Lradiant/KaraokeAudioProcessor$Hop;->inst:[B
 
     .line 99
-    iput-object p8, p0, Lradiant/KaraokeAudioProcessor$Hop;->window:[B
-
-    .line 100
-    iput-object p9, p0, Lradiant/KaraokeAudioProcessor$Hop;->k:[B
-
-    .line 101
-    iput-object p10, p0, Lradiant/KaraokeAudioProcessor$Hop;->inst:[B
-
-    .line 102
     return-void
 .end method
 
@@ -79,7 +84,7 @@
 .method endFrame()J
     .registers 5
 
-    .line 105
+    .line 102
     iget-wide v0, p0, Lradiant/KaraokeAudioProcessor$Hop;->startFrame:J
 
     iget v2, p0, Lradiant/KaraokeAudioProcessor$Hop;->frames:I

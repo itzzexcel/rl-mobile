@@ -7,6 +7,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -80,6 +82,17 @@ fun AboutScreenContent(state: State<AboutScreenState>) {
                         roles = "Radiant Lyrics",
                         avatarUrl = lead?.avatarUrl,
                         profileUrl = lead?.url ?: "${GitCafeService.SITE_URL}/${BuildConfig.PATCHES_REPO_OWNER}",
+                    )
+                }
+            }
+
+            // The credit that ADDITIONAL-TERMS.md asks forks to show, with its link
+            item(key = "FORK_CREDIT") {
+                val uriHandler = LocalUriHandler.current
+                TextButton(onClick = { uriHandler.openUri("https://radiant-lyrics.org") }) {
+                    Text(
+                        text = stringResource(R.string.fork_credit),
+                        textAlign = TextAlign.Center,
                     )
                 }
             }

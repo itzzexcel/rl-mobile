@@ -7,6 +7,7 @@ import com.meowarex.rlmobile.network.models.RLRelease
 import com.meowarex.rlmobile.network.models.RLReleases
 import com.meowarex.rlmobile.network.utils.ApiResponse
 import com.meowarex.rlmobile.network.utils.chain
+import com.meowarex.rlmobile.network.utils.getOrThrow
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.url
@@ -27,6 +28,17 @@ class RLReleasesService(
             url(release.url(DATA_JSON))
             cache(force)
         }
+
+    /**
+     * The newest patches for the TIDAL version that this build's karaoke patches were checked against. A release
+     * for another TIDAL version could make the whole patching run fail, so it waits for a Manager update.
+     */
+    suspend fun getCompatibleRelease(force: Boolean = false): RLRelease =
+        getReleases(force).getOrThrow().versions
+            .filter { it.has(PATCHES_ZIP) && it.has(DATA_JSON) && it.semVer != null }
+            .sortedByDescending { it.semVer!! }
+            .firstOrNull { getBuildInfo(it, force).getOrThrow().tidalVersionCode == BuildConfig.VERIFIED_TIDAL_VERSION }
+            ?: throw IllegalStateException("No patches release for TIDAL ${BuildConfig.VERIFIED_TIDAL_VERSION}")
 
     // Built by CI from full git history
     suspend fun getContributors(force: Boolean = false): ApiResponse<List<Contributor>> =

@@ -120,7 +120,8 @@ echo "==> post-process"
 # the stubs declare legal names and we restore the real ones here.
 # Only touch files that need it, and keep their line endings (-b: no CRLF stripping on Windows sed).
 sedb=""; if sed --help 2>&1 | grep -q -- '--binary'; then sedb="-b"; fi
-grep -rlZ 'NHjbRc\|getWidthImpl\|getHeightImpl\|drawxKDEd0' "$OUT/smali" --include='*.smali' | xargs -0 -r sed $sedb -i \
+# No file may need it, and that is not an error.
+{ grep -rlZ 'NHjbRc\|getWidthImpl\|getHeightImpl\|drawxKDEd0' "$OUT/smali" --include='*.smali' || true; } | xargs -0 -r sed $sedb -i \
     -e 's/getSizeNHjbRc/getSize-NH-jbRc/g' \
     -e 's/getIntrinsicSizeNHjbRc/getIntrinsicSize-NH-jbRc/g' \
     -e 's/getWidthImpl/getWidth-impl/g' \

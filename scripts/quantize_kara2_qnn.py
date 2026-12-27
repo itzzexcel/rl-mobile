@@ -1,9 +1,15 @@
-"""Quantize UVR_MDXNET_KARA_2.onnx and UVR-MDX-NET-Inst_HQ_3.onnx to QNN QDQ A16W8 for Hexagon HTP NPU."""
+"""Quantize UVR_MDXNET_KARA_2.onnx and UVR-MDX-NET-Inst_HQ_3.onnx to QNN QDQ A16W8 for Hexagon HTP NPU.
+
+The shipped models use --mode a16w8pc with --music pointing at a folder of real songs. Measured on an SM8735 against
+the original models, A16W16 is about 13 dB worse than A16W8 per-channel, although a CPU shows the opposite. Always
+measure on the phone (KaraokeDebugReceiver, phase "file").
+"""
 
 from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +28,7 @@ from onnxruntime.quantization.execution_providers.qnn import (
     qnn_preprocess_model,
 )
 
-OUT_DIR = Path(r"C:\Users\excel\Projects\rl-mobile\local_model_weights")
+OUT_DIR = Path(__file__).resolve().parent.parent / "local_model_weights"
 SR = 44100
 
 
@@ -241,7 +247,20 @@ def eval_multi_level(ref_path: Path, qdq_path: Path, spec: ModelQuantSpec) -> bo
     return ok
 
 
-def quantize_one(spec: ModelQuantSpec, mode: str = "a16w16", force: bool = False) -> bool:
+def music_tensors(folder: Path, spec: ModelQuantSpec, count: int = 8) -> list[np.ndarray]:
+    """One window from each of [count] songs spread over [folder]."""
+    samples = (spec.dim_t - 1) * spec.hop
+    files = sorted(folder.rglob("*.flac"))
+    out = []
+    for path in files[:: max(1, len(files) // count)][:count]:
+        cmd = ["ffmpeg", "-v", "error", "-ss", "65", "-t", "6", "-i", str(path), "-f", "f32le", "-ac", "2", "-ar", str(SR), "-"]
+        pcm = np.frombuffer(subprocess.run(cmd, capture_output=True, check=True).stdout, dtype="<f4").reshape(-1, 2)
+        if len(pcm) >= samples:
+            out.append(_stft_tensor(pcm[:samples, 0], pcm[:samples, 1], spec))
+    return out
+
+
+def quantize_one(spec: ModelQuantSpec, mode: str = "a16w8pc", force: bool = False, music: Path | None = None) -> bool:
     out_path = Path(f"{spec.out_prefix}_{mode}.onnx")
     if not force and out_path.exists() and out_path.stat().st_size > 1_000_000:
         print(f"[{spec.name}] Already exists ({out_path.stat().st_size / (1024 * 1024):.2f} MB), skipping.")
@@ -268,8 +287,11 @@ def quantize_one(spec: ModelQuantSpec, mode: str = "a16w16", force: bool = False
 
     rng = np.random.default_rng(12345 + spec.dim_f)
     cal_samples = [make_stft_tensor(rng, i, spec) for i in range(24)]
+    if music is not None:
+        # Real songs, plus the synthetic windows that reach full scale
+        cal_samples = music_tensors(music, spec) + [cal_samples[i] for i in (4, 9, 16, 17, 18, 19, 21, 23)]
     cal_peak = max(float(np.max(np.abs(s))) for s in cal_samples)
-    print(f"[{spec.name}] Generated 24 calibration samples (max |STFT|={cal_peak:.1f})")
+    print(f"[{spec.name}] Calibrating with {len(cal_samples)} samples (max |STFT|={cal_peak:.1f})")
     reader = StftCalibrationReader(cal_samples)
 
     if mode == "a16w16":
@@ -281,7 +303,7 @@ def quantize_one(spec: ModelQuantSpec, mode: str = "a16w16", force: bool = False
             activation_type=QuantType.QUInt16,
             weight_type=QuantType.QInt16,
         )
-    elif mode == "a16w8_perch":
+    elif mode == "a16w8pc":
         print(f"[{spec.name}] Running QNN QDQ A16W8 per-channel (QUInt16 act, QInt8 wt, per_channel=True)...")
         qcfg = get_qnn_qdq_config(
             str(preproc),
@@ -309,11 +331,12 @@ def quantize_one(spec: ModelQuantSpec, mode: str = "a16w16", force: bool = False
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["a16w16", "a16w8_perch", "a16w8"], default="a16w16")
+    parser.add_argument("--mode", choices=["a16w16", "a16w8pc", "a16w8"], default="a16w8pc")
+    parser.add_argument("--music", type=Path, help="Folder with FLAC files to calibrate with (needs ffmpeg)")
     parser.add_argument("--force", action="store_true", help="Regenerate quantized models even if already present")
     args = parser.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    results = [quantize_one(m, mode=args.mode, force=args.force) for m in MODELS]
+    results = [quantize_one(m, mode=args.mode, force=args.force, music=args.music) for m in MODELS]
     return 0 if all(results) else 1
 
 

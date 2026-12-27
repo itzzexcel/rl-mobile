@@ -75,7 +75,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
         mutableStateOf(KaraokeBackend(KaraokeBackendKind.UNSUPPORTED, "", "", "Detecting NPU..."))
     }
     var backendKnown by remember { mutableStateOf(false) }
-    val formatLabel = if (backend.kind == KaraokeBackendKind.NNAPI) "FP32 (NNAPI FP16 compute)" else "QNN A16W16"
+    val formatLabel = if (backend.kind == KaraokeBackendKind.NNAPI) "FP32 (NNAPI FP16 compute)" else "QNN A16W8"
     var denoiseOn by remember { mutableStateOf(true) }
 
     var npuRunning by remember { mutableStateOf(false) }
@@ -175,7 +175,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                 karaDownloading -> "Downloading ${(karaProgress * 100).toInt()}%..."
                 !backend.isSupported && !karaInstalled -> backend.reason ?: "Unsupported SoC"
                 karaInstalled -> "Installed · $karaSizeMb MB · $formatLabel"
-                karaLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W16"
+                karaLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W8"
                 else -> "Not installed · $formatLabel"
             },
             buttonText = when {
@@ -194,7 +194,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
                 instDownloading -> "Downloading ${(instProgress * 100).toInt()}%..."
                 !backend.isSupported && !instInstalled -> backend.reason ?: "Unsupported SoC"
                 instInstalled -> "Installed · $instSizeMb MB · $formatLabel"
-                instLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W16"
+                instLegacyFp32 -> "Outdated FP32 model · Tap Download for QNN A16W8"
                 else -> "Not installed · $formatLabel"
             },
             buttonText = when {
@@ -295,7 +295,7 @@ fun KaraokePatchControls(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun KaraokeControlRow(
+internal fun KaraokeControlRow(
     title: String,
     subtitle: String,
     buttonText: String,

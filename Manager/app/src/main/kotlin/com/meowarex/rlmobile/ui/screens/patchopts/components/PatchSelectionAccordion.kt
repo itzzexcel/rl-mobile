@@ -39,6 +39,7 @@ import com.meowarex.rlmobile.ui.theme.radiantSurface
 import com.meowarex.rlmobile.ui.theme.glassSurface
 import com.meowarex.rlmobile.ui.components.NewPin
 import com.meowarex.rlmobile.ui.components.TitleWithNewPin
+import com.meowarex.rlmobile.ui.screens.patchopts.AVRCP_SEEK_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.KARAOKE_NPU_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.LocalPatchChanges
 import com.meowarex.rlmobile.ui.screens.patchopts.OptionSpec
@@ -187,8 +188,9 @@ fun PatchSelectionList(
         val hasSheetOptions = patch.advancedOptions.any { !it.isInline }
         val companionApp = patch.companionApp
         val isKaraokePatch = patch.id == KARAOKE_NPU_PATCH_ID
+        val isBluetoothSeekPatch = patch.id == AVRCP_SEEK_PATCH_ID
         val hasSettings = patch.variants.isNotEmpty() || inlineOptions.isNotEmpty() || hasSheetOptions ||
-            companionApp != null || isKaraokePatch
+            companionApp != null || isKaraokePatch || isBluetoothSeekPatch
 
         // When a patch is enabled and has settings show a carded view of the settings
         val carded = checked && hasSettings
@@ -309,6 +311,10 @@ fun PatchSelectionList(
 
                         if (isKaraokePatch) {
                             KaraokePatchControls()
+                        }
+
+                        if (isBluetoothSeekPatch) {
+                            BluetoothSeekPatchControls()
                         }
 
                         if (companionApp != null) {

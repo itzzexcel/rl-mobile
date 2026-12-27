@@ -31,9 +31,9 @@ object ModelCatalog {
 
     val KARAOKE_SPEC = MdxModelSpec(
         mode = "karaoke",
-        fileName = "UVR_MDXNET_KARA_2_qnn_a16w16.onnx",
+        fileName = "UVR_MDXNET_KARA_2_qnn_a16w8pc.onnx",
         legacyFileName = "UVR_MDXNET_KARA_2.onnx",
-        downloadUrl = "https://github.com/itzzexcel/rl-mobile/releases/download/karaoke-models-a16w16/UVR_MDXNET_KARA_2_qnn_a16w16.onnx",
+        downloadUrl = "https://github.com/itzzexcel/rl-mobile/releases/download/karaoke-models-a16w8pc/UVR_MDXNET_KARA_2_qnn_a16w8pc.onnx",
         dimF = 2048,
         dimT = 256,
         nFft = 5120,
@@ -46,9 +46,9 @@ object ModelCatalog {
 
     val INSTRUMENTAL_SPEC = MdxModelSpec(
         mode = "instrumental",
-        fileName = "UVR-MDX-NET-Inst_HQ_3_qnn_a16w16.onnx",
+        fileName = "UVR-MDX-NET-Inst_HQ_3_qnn_a16w8pc.onnx",
         legacyFileName = "UVR-MDX-NET-Inst_HQ_3.onnx",
-        downloadUrl = "https://github.com/itzzexcel/rl-mobile/releases/download/karaoke-models-a16w16/UVR-MDX-NET-Inst_HQ_3_qnn_a16w16.onnx",
+        downloadUrl = "https://github.com/itzzexcel/rl-mobile/releases/download/karaoke-models-a16w8pc/UVR-MDX-NET-Inst_HQ_3_qnn_a16w8pc.onnx",
         dimF = 3072,
         dimT = 256,
         nFft = 6144,
@@ -81,7 +81,7 @@ object ModelCatalog {
         file.exists() && file.length() > MAX_QUANTIZED_MODEL_BYTES
 
     /** Short model format label for the UI. */
-    fun modelFormatLabel(context: Context): String = if (usesNnapi(context)) "FP32 (NNAPI FP16 compute)" else "QNN A16W16"
+    fun modelFormatLabel(context: Context): String = if (usesNnapi(context)) "FP32 (NNAPI FP16 compute)" else "QNN A16W8"
 
     fun isQuantizedModelFile(file: File): Boolean =
         file.exists() && file.length() in (MIN_MODEL_BYTES + 1)..MAX_QUANTIZED_MODEL_BYTES
@@ -109,11 +109,10 @@ object ModelCatalog {
         }
         val sdcardDir = File(Environment.getExternalStorageDirectory(), "RadiantLyrics/models")
         val appDir = getAppModelsDir(context)
+        // Older quantized models have other names and are left out on purpose: they sound clearly worse on the NPU
         val candidates = listOf(
             File(sdcardDir, spec.fileName),
-            File(appDir, spec.fileName),
-            File(sdcardDir, spec.legacyFileName),
-            File(appDir, spec.legacyFileName)
+            File(appDir, spec.fileName)
         )
         candidates.firstOrNull { isQuantizedModelFile(it) }?.let { return it }
         return File(appDir, spec.fileName)

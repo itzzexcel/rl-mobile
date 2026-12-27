@@ -16,10 +16,7 @@ import androidx.work.*
 import com.meowarex.rlmobile.BuildConfig
 import com.meowarex.rlmobile.R
 import com.meowarex.rlmobile.manager.PreferencesManager
-import com.meowarex.rlmobile.network.services.RLReleasesService
-import com.meowarex.rlmobile.network.services.GitCafeService
-import com.meowarex.rlmobile.network.utils.SemVer
-import com.meowarex.rlmobile.network.utils.fold
+import com.meowarex.rlmobile.network.services.ForkReleasesService
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import java.util.concurrent.TimeUnit
@@ -33,23 +30,22 @@ class UpdateCheckWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params), KoinComponent {
 
-    private val releases: RLReleasesService by inject()
-    private val gitcafe: GitCafeService by inject()
+    private val forkReleases: ForkReleasesService by inject()
     private val prefs: PreferencesManager by inject()
 
     override suspend fun doWork(): Result {
         if (!prefs.autoUpdateCheck) return Result.success()
 
-        val current = SemVer.parseOrNull(BuildConfig.VERSION_NAME) ?: return Result.success()
+        val update = try {
+            forkReleases.findUpdate() ?: return Result.success()
+        } catch (t: Throwable) {
+            Log.w(BuildConfig.TAG, "Failed to check for updates", t)
+            return Result.retry()
+        }
 
-        val version = releases.getReleases().fold(
-            success = { it.latestWith(RLReleasesService.MANAGER_APK)?.semVer },
-            fail = { return Result.retry() },
-        ) ?: return Result.success()
-        if (current >= version) return Result.success()
-
-        Log.i(BuildConfig.TAG, "Update available: $version (installed $current)")
-        postUpdateNotification(version.toString(), gitcafe.getLatestCommitTitles())
+        Log.i(BuildConfig.TAG, "Update available: ${update.version} (installed build ${BuildConfig.FORK_BUILD})")
+        // The commit list comes from upstream's repo, so it does not describe this update
+        postUpdateNotification(update.version, commits = emptyList())
         return Result.success()
     }
 

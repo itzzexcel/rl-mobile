@@ -1,0 +1,76 @@
+--- a/com/tidal/android/feature/playerscreen/ui/composables/c2.smali
++++ b/com/tidal/android/feature/playerscreen/ui/composables/c2.smali
+@@ -800,8 +800,12 @@
+ 
+     move/from16 v18, v11
+ 
+     .line 45
++    invoke-static/range {v14 .. v14}, Lradiant/NothingType;->title(Lw10/c2;)Lw10/c2;
++
++    move-result-object v14
++
+     invoke-static/range {v13 .. v23}, Lcom/tidal/android/core/ui/composable/x;->a(Ljava/lang/String;Lw10/c2;Landroidx/compose/ui/Modifier;ZZZZZZLandroidx/compose/runtime/Composer;I)V
+ 
+     .line 46
+     invoke-interface {v1}, Landroidx/compose/runtime/Composer;->rememberedValue()Ljava/lang/Object;
+@@ -891,8 +895,12 @@
+ 
+     move-object/from16 v20, v4
+ 
+     .line 53
++    invoke-static/range {v20 .. v20}, Lradiant/NothingType;->text(Lw10/c2;)Lw10/c2;
++
++    move-result-object v20
++
+     invoke-static/range {v13 .. v23}, Lcom/squareup/ui/market/components/MarketLabelKt;->e(Ljava/lang/String;Landroidx/compose/ui/Modifier;IILcom/squareup/ui/market/text/a;Landroidx/compose/foundation/interaction/MutableInteractionSource;Lyl0/l;Lw10/c2;Landroidx/compose/runtime/Composer;II)V
+ 
+     .line 54
+     invoke-interface/range {v21 .. v21}, Landroidx/compose/runtime/Composer;->endNode()V
+--- a/com/tidal/android/feature/playerscreen/ui/composables/SeekbarAndTimeKt.smali
++++ b/com/tidal/android/feature/playerscreen/ui/composables/SeekbarAndTimeKt.smali
+@@ -2801,8 +2801,12 @@
+     move-object/from16 v15, v29
+ 
+     .line 610
+     .line 611
++    invoke-static/range {v15 .. v15}, Lradiant/NothingType;->digits(Lw10/c2;)Lw10/c2;
++
++    move-result-object v15
++
+     invoke-static/range {v8 .. v18}, Lcom/squareup/ui/market/components/MarketLabelKt;->e(Ljava/lang/String;Landroidx/compose/ui/Modifier;IILcom/squareup/ui/market/text/a;Landroidx/compose/foundation/interaction/MutableInteractionSource;Lyl0/l;Lw10/c2;Landroidx/compose/runtime/Composer;II)V
+ 
+     .line 612
+     .line 613
+@@ -3250,8 +3254,12 @@
+     move/from16 v17, v0
+ 
+     .line 826
+     .line 827
++    invoke-static/range {v15 .. v15}, Lradiant/NothingType;->digits(Lw10/c2;)Lw10/c2;
++
++    move-result-object v15
++
+     invoke-static/range {v8 .. v18}, Lcom/squareup/ui/market/components/MarketLabelKt;->e(Ljava/lang/String;Landroidx/compose/ui/Modifier;IILcom/squareup/ui/market/text/a;Landroidx/compose/foundation/interaction/MutableInteractionSource;Lyl0/l;Lw10/c2;Landroidx/compose/runtime/Composer;II)V
+ 
+     .line 828
+     .line 829
+--- a/h20/a.smali
++++ b/h20/a.smali
+@@ -849,8 +849,17 @@
+ 
+     .annotation build Landroidx/compose/runtime/ReadOnlyComposable;
+     .end annotation
+ 
++    invoke-static {p0}, Lradiant/NothingType;->family(I)Landroidx/compose/ui/text/font/FontFamily;
++
++    move-result-object v0
++
++    if-eqz v0, :rl_own_font
++
++    return-object v0
++
++    :rl_own_font
+     .line 1
+     invoke-static {}, Landroidx/compose/runtime/ComposerKt;->isTraceInProgress()Z
+ 
+     .line 2

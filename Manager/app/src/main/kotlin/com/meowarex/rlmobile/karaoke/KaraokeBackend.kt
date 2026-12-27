@@ -9,7 +9,7 @@ import java.io.File
 /**
  * Picks the on-device accelerator for MDX-NET separation from the phone's SoC.
  *
- *  - Qualcomm Snapdragon: QNN on the Hexagon HTP NPU with the A16W16 QDQ models (unchanged path).
+ *  - Qualcomm Snapdragon: QNN on the Hexagon HTP NPU with the A16W8 (per-channel) QDQ models.
  *  - Samsung Exynos, Google Tensor: NNAPI (Samsung/Google NPU drivers) with the original FP32 models
  *    and relaxed FP16 compute. ORT's NNAPI EP only takes FP32 or 8-bit tensors, so FP16 runs inside the
  *    driver (NNAPI_FLAG_USE_FP16) rather than from an FP16 file. NNAPI is deprecated since Android 15
@@ -96,8 +96,8 @@ data class KaraokeBackend(
                 "qnn" -> base.copy(kind = KaraokeBackendKind.QNN_HTP, reason = null)
                 else -> base
             }
-            // The bundled ORT decides what can run: onnxruntime-android-qnn has QNN but no NNAPI, and the stock
-            // onnxruntime-android has NNAPI but no QNN. Both cannot ship in one APK (same native library).
+            // Both ONNX Runtime builds are bundled, but a process can only use one
+            OrtRuntime.prepare(context, chosen.kind)
             val required = when (chosen.kind) {
                 KaraokeBackendKind.QNN_HTP -> OrtProvider.QNN
                 KaraokeBackendKind.NNAPI -> OrtProvider.NNAPI
@@ -105,9 +105,9 @@ data class KaraokeBackend(
             }
             if (required != null && !hasProvider(required)) {
                 val reason = if (chosen.kind == KaraokeBackendKind.NNAPI) {
-                    "${chosen.vendor} needs the NNAPI build of the Manager (this build is Snapdragon/QNN-only)"
+                    "The NNAPI runtime did not load on this ${chosen.vendor} phone (needs 64-bit ARM)"
                 } else {
-                    "This Manager build has no QNN runtime (Snapdragon needs the QNN build)"
+                    "The QNN runtime did not load on this phone"
                 }
                 return chosen.copy(kind = KaraokeBackendKind.UNSUPPORTED, reason = reason)
             }

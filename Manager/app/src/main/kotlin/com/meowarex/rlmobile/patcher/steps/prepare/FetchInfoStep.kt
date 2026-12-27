@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import androidx.compose.runtime.Stable
 import com.meowarex.rlmobile.R
+import com.meowarex.rlmobile.manager.BundledPatches
 import com.meowarex.rlmobile.manager.CachedReleaseInfo
 import com.meowarex.rlmobile.manager.PathManager
 import com.meowarex.rlmobile.manager.ReleaseInfoCache
@@ -26,6 +27,7 @@ class FetchInfoStep(
     private val pinnedVersion: String? = null,
 ) : Step(), KoinComponent {
     private val releases: RLReleasesService by inject()
+    private val bundled: BundledPatches by inject()
     private val context: Application by inject()
     private val paths: PathManager by inject()
     private val json: Json by inject()
@@ -40,6 +42,14 @@ class FetchInfoStep(
         private set
 
     override suspend fun execute(container: StepRunner) {
+        bundled.info?.let {
+            data = it
+            patchesAssetUrl = ""
+            container.log("Using the patches bundled with this Manager: $data")
+            ReleaseInfoCache.save(paths, json, CachedReleaseInfo(it, ""))
+            return
+        }
+
         // Fetch the latest release and refresh the cache (when online)
         if (context.isOnline()) {
             try {
@@ -74,10 +84,7 @@ class FetchInfoStep(
 
     private suspend fun fetchFromRemote(container: StepRunner) {
         container.log("Fetching latest release from ${RLReleasesService.SITE_URL}")
-        val release = releases.getReleases(force = true).getOrThrow()
-            .latestWith(RLReleasesService.PATCHES_ZIP)
-            ?: throw IllegalStateException("No release with ${RLReleasesService.PATCHES_ZIP} found")
-        useRelease(container, release)
+        useRelease(container, releases.getCompatibleRelease(force = true))
     }
 
     private suspend fun fetchPinned(container: StepRunner, version: String) {

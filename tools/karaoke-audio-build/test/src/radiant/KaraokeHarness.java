@@ -784,7 +784,72 @@ public final class KaraokeHarness {
                 maxQueueMs, dryDuringStall, envBad, recoveredBad));
     }
 
+    /** Audible-range test tones; the same instant has the same value at every sample rate. */
+    static double tone(long frame, int rate, int ch) {
+        double t = (double) frame / rate;
+        double shift = ch * 0.7;
+        return 6000 * Math.sin(2 * Math.PI * 440 * t + shift) + 5000 * Math.sin(2 * Math.PI * 5000 * t)
+                + 4000 * Math.sin(2 * Math.PI * 15000 * t + shift);
+    }
+
+    static void testSampleRate(int rate) throws Exception {
+        System.out.println("== " + rate + " Hz stream: separated at 44.1 kHz, output in place and complete");
+        KaraokeResampler rs = KaraokeResampler.create(rate);
+        int modelFrames = 20000;
+        byte[] src = new byte[(int) Math.ceil(modelFrames * (double) rate / SR) * 4];
+        for (int i = 0; i < src.length / 2; i++) {
+            int v = (int) Math.round(tone(i / 2, rate, i % 2));
+            src[i * 2] = (byte) v;
+            src[i * 2 + 1] = (byte) (v >> 8);
+        }
+        byte[] model = new byte[modelFrames * 4];
+        rs.toModel(src, src.length / 4, model, modelFrames);
+        double worst = 0;
+        for (int i = 200; i < (modelFrames - 200) * 2; i++) {
+            int v = (model[i * 2] & 0xFF) | (model[i * 2 + 1] << 8);
+            worst = Math.max(worst, Math.abs(v - tone(i / 2, SR, i % 2)));
+        }
+        check(worst < 8, "pitch or timing wrong after conversion, error " + worst);
+
+        resetBridge();
+        KaraokeBridge.delayMs = 5;
+        KaraokeAudioProcessor p = new KaraokeAudioProcessor();
+        p.configure(new AudioFormat(rate, 2, 2));
+        p.flush();
+        Samples out = new Samples();
+        long total = 14L * rate + 321;
+        int block = rate / 20;
+        double worstWet = 0;
+        for (long at = 0; at < total; ) {
+            int n = (int) Math.min(block, total - at);
+            ByteBuffer bb = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n * 2; i++) bb.putShort((short) Math.round(tone(at + i / 2, rate, i % 2)));
+            bb.flip();
+            p.queueInput(bb);
+            take(p, out);
+            at += n;
+            Thread.sleep(12L); // let the worker keep up: this feeds faster than real time
+        }
+        p.queueEndOfStream();
+        take(p, out);
+        check(out.frames() == total, "frames in " + total + " out " + out.frames());
+        // From the second hop to just before the end, where the padding silence rings into the filter
+        for (int i = 3 * rate; i < total - 200; i++) {
+            for (int ch = 0; ch < 2; ch++) worstWet = Math.max(worstWet, Math.abs(out.a[i * 2 + ch] - tone(i, rate, ch) / 2));
+        }
+        check(worstWet < 12, "separated output off by " + worstWet);
+        System.out.println(String.format("   converted within %.1f, separated output within %.1f of 32767, calls %d",
+                worst, worstWet, KaraokeBridge.calls));
+    }
+
+    private static void take(KaraokeAudioProcessor p, Samples out) {
+        ByteBuffer o = p.getOutput();
+        o.order(ByteOrder.LITTLE_ENDIAN);
+        while (o.remaining() >= 2) out.add(o.getShort());
+    }
+
     public static void main(String[] args) throws Exception {
+        for (int rate : new int[] {44100, 48000, 88200, 96000, 176400, 192000}) testSampleRate(rate);
         long t0 = System.currentTimeMillis();
         testIdentityConservation(false);
         testIdentityConservation(true);

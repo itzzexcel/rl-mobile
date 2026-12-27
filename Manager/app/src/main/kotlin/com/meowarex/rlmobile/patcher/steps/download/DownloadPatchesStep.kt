@@ -2,6 +2,7 @@ package com.meowarex.rlmobile.patcher.steps.download
 
 import androidx.compose.runtime.Stable
 import com.meowarex.rlmobile.R
+import com.meowarex.rlmobile.manager.BundledPatches
 import com.meowarex.rlmobile.manager.PathManager
 import com.meowarex.rlmobile.network.utils.SemVer
 import com.meowarex.rlmobile.patcher.StepRunner
@@ -18,6 +19,7 @@ class DownloadPatchesStep(
     private val custom: PatchComponent?,
 ) : DownloadStep<SemVer>(), KoinComponent {
     private val paths: PathManager by inject()
+    private val bundled: BundledPatches by inject()
 
     override val localizedName = R.string.patch_step_dl_smali
 
@@ -42,6 +44,13 @@ class DownloadPatchesStep(
             }
 
             state = StepState.Skipped
+            return
+        }
+
+        if (bundled.info != null) {
+            bundled.copyTo(getStoredFile(container))
+            verify(container)
+            container.log("Copied the bundled patches")
             return
         }
 

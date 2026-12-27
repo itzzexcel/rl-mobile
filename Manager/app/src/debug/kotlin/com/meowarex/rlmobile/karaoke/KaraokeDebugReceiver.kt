@@ -23,7 +23,7 @@ import kotlin.math.sin
 
 /**
  * Debug builds only. Runs the karaoke self-test without the UI and logs the JSON report under tag KaraokeDebug:
- *   adb shell am broadcast -n com.meowarex.rlmobile.qnn/com.meowarex.rlmobile.karaoke.KaraokeDebugReceiver
+ *   adb shell am broadcast -n com.itzzexcel.rlmobile.debug/com.meowarex.rlmobile.karaoke.KaraokeDebugReceiver
  * --es download karaoke|instrumental starts the automatic model download instead.
  * Optional extras: --es backend qnn|nnapi|auto, --es denoiseBatch 1|2|auto (written to the override files,
  * applied in a fresh process: the receiver kills its process after reporting).
@@ -35,6 +35,8 @@ import kotlin.math.sin
  *   new      TX_SEPARATE_STEMS, 90112-frame hop every 2.04 s, K only
  *   newinst  same with flag bit0 (K + Inst)
  *   idle     no inference, sampling only (baseline)
+ *   file     separates in.pcm (s16le stereo 44.1 kHz) from the external files dir, hop by hop like patched TIDAL,
+ *            into out_i.pcm (Inst) and out_k.pcm (backing vocals; K with --ez inst false). Nothing is played.
  *   modes    per HTP vote: ms per K, per I, per K+I+denoise (worst case), one hop per second
  * Extras: --ei seconds 30, --es perf <vote> (pin the HTP vote), --es post <vote> (post-run vote),
  * --ez worst true (quiet input: every hop denoised), --es modes burst,balanced,... --ei iters 3.
@@ -109,6 +111,7 @@ class KaraokeDebugReceiver : BroadcastReceiver() {
                     "newinst" -> cadence(out, shm, legacy = false, needInst = true, outFrames = 90112)
                     "idle" -> idle(out)
                     "modes" -> modes(out, shm)
+                    "file" -> file(out, shm)
                     else -> out.put("error", "unknown phase")
                 }
             } finally {
@@ -156,11 +159,57 @@ class KaraokeDebugReceiver : BroadcastReceiver() {
 
         private class Hop(val ok: Boolean, val error: String?, val totalMs: Double, val wallMs: Double, val mask: Int)
 
-        private fun transact(shm: SharedMemory, legacy: Boolean, needInst: Boolean, outFrames: Int): Hop {
+        /** Same windows as KaraokeAudioProcessor: each hop has 16384 frames of lookahead and silence before the start. */
+        private fun file(out: JSONObject, shm: SharedMemory) {
+            val dir = app.getExternalFilesDir(null)
+            val pcm = File(dir, "in.pcm").readBytes()
+            val hop = 90112
+            val lookahead = 16384
+            val needInst = intent.getBooleanExtra("inst", true)
+            if (!prewarm(out, shm, legacy = false, needInst = needInst, outFrames = hop)) return
+            var hops = 0
+            File(dir, "out_k.pcm").outputStream().use { outK ->
+                File(dir, "out_i.pcm").outputStream().use { outI ->
+                    val slice = ByteArray(hop * 4)
+                    var start = 0
+                    while ((start + hop + lookahead) * 4 <= pcm.size) {
+                        val from = start + hop + lookahead - windowFrames
+                        val buf = shm.map(OsConstants.PROT_READ or OsConstants.PROT_WRITE, 0, windowFrames * 4)
+                        try {
+                            for (i in 0 until maxOf(0, -from) * 4) buf.put(i, 0)
+                            buf.position(maxOf(0, -from) * 4)
+                            buf.put(pcm, maxOf(0, from) * 4, (windowFrames - maxOf(0, -from)) * 4)
+                            val h = transact(shm, false, needInst, hop, windowFrames - lookahead - hop)
+                            if (!h.ok || (needInst && (h.mask and KaraokeRelayEngine.MASK_I) == 0)) {
+                                out.put("error", h.error ?: "no Inst stem")
+                                return
+                            }
+                            buf.position(0)
+                            buf.get(slice)
+                            outK.write(slice)
+                            buf.get(slice)
+                            outI.write(slice)
+                        } finally {
+                            SharedMemory.unmap(buf)
+                        }
+                        start += hop
+                        hops++
+                    }
+                }
+            }
+            out.put("hops", hops)
+        }
+
+        private fun transact(
+            shm: SharedMemory,
+            legacy: Boolean,
+            needInst: Boolean,
+            outFrames: Int,
+            outStart: Int = windowFrames - 2048 - outFrames,
+        ): Hop {
             val data = Parcel.obtain()
             val reply = Parcel.obtain()
             try {
-                val outStart = windowFrames - 2048 - outFrames
                 data.writeInterfaceToken(KaraokeRelayEngine.DESCRIPTOR)
                 val code = if (legacy) {
                     data.writeString("karaoke")

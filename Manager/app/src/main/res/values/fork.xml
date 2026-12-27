@@ -1,0 +1,4 @@
+<resources>
+  <string name="fork_app_name" translatable="false">RL Karaoke Manager</string>
+  <string name="fork_credit" translatable="false">Modified fork by itzzexcel, based on Radiant Lyrics by meowarex: radiant-lyrics.org</string>
+</resources>

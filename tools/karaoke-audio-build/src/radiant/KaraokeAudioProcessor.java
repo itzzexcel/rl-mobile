@@ -42,19 +42,13 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private static final int LOOKAHEAD_FRAMES = 16384;
     private static final int XFADE_FRAMES = 512;
     private static final int XFADE_BYTES = XFADE_FRAMES * 4;
-    private static final int DISPATCH_SLICE_FRAMES = HOP_FRAMES + XFADE_FRAMES;
-    private static final int DISPATCH_SLICE_BYTES = DISPATCH_SLICE_FRAMES * 4;
-    private static final int DISPATCH_OUT_START = WINDOW_FRAMES - LOOKAHEAD_FRAMES - DISPATCH_SLICE_FRAMES;
-    /** Input needed past a hop's first output frame before that hop can be dispatched. */
-    private static final int DISPATCH_LEAD_FRAMES = DISPATCH_SLICE_FRAMES + LOOKAHEAD_FRAMES;
     /**
      * Output starts once two hops are dispatched, so the steady-state lag is just under
      * PRIME_HOPS * HOP + XFADE + LOOKAHEAD = 197120 frames (4.47 s).
      */
     private static final int PRIME_HOPS = 2;
-    /** Dry history ring. Must hold the lag plus one input buffer (lag < 197120 frames). */
+    /** Dry history ring at 44.1 kHz. Must hold the lag plus one input buffer (lag < 197120 frames). */
     private static final int RING_FRAMES = 393216;
-    private static final int RING_BYTES = RING_FRAMES * 4;
     private static final int TOGGLE_XFADE_FRAMES = 1323;
     /** Hops queued or running on the worker before dispatch skips a hop. */
     private static final int MAX_IN_FLIGHT = 3;
@@ -73,6 +67,8 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
      */
     private static final class Hop {
         final int generation;
+        /** Sample rate of the window and stems. */
+        final int rate;
         /** Global frame index of the first output frame. */
         final long startFrame;
         /** Output frames this hop covers (HOP_FRAMES, or the end-of-stream tail length). */
@@ -88,9 +84,10 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         /** I slice, null when the Inst pass did not run for this hop. */
         byte[] inst;
 
-        Hop(int generation, long startFrame, int frames, int sliceFrames, int outStartInWindow,
+        Hop(int generation, int rate, long startFrame, int frames, int sliceFrames, int outStartInWindow,
             boolean needInst, byte[] window, byte[] k, byte[] inst) {
             this.generation = generation;
+            this.rate = rate;
             this.startFrame = startFrame;
             this.frames = frames;
             this.sliceFrames = sliceFrames;
@@ -133,8 +130,25 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         }
     }
 
-    private final BufferPool windowPool = new BufferPool(WINDOW_BYTES, POOL_MAX_WINDOWS);
-    private final BufferPool stemPool = new BufferPool(DISPATCH_SLICE_BYTES, POOL_MAX_STEMS);
+    // The sizes above in frames of the current stream; applyRate() changes them together with the pools.
+    private int rate = KaraokeResampler.MODEL_RATE;
+    private int windowFrames = WINDOW_FRAMES;
+    private int hopFrames = HOP_FRAMES;
+    private int lookaheadFrames = LOOKAHEAD_FRAMES;
+    private int ringFrames = RING_FRAMES;
+    private int ringBytes = RING_FRAMES * 4;
+    /** Frames requested per hop: the hop plus the crossfade into the next one. */
+    private int sliceFramesAtRate = HOP_FRAMES + XFADE_FRAMES;
+    /** Input needed past a hop's first output frame before that hop can be dispatched. */
+    private int leadFrames = HOP_FRAMES + XFADE_FRAMES + LOOKAHEAD_FRAMES;
+    private volatile BufferPool windowPool = new BufferPool(WINDOW_BYTES, POOL_MAX_WINDOWS);
+    private volatile BufferPool stemPool = new BufferPool((HOP_FRAMES + XFADE_FRAMES) * 4, POOL_MAX_STEMS);
+
+    // Worker-thread-only sample rate conversion, for streams that are not 44.1 kHz.
+    private KaraokeResampler resampler = null;
+    private byte[] modelWindow = null;
+    private byte[] modelK = new byte[0];
+    private byte[] modelI = new byte[0];
 
     private final Object queueLock = new Object();
     private final LinkedList<Hop> pendingQueue = new LinkedList<Hop>();
@@ -232,12 +246,9 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             try {
                 boolean wantInst = task.needInst || KaraokeBridge.needsInstPass();
                 if (wantInst && task.inst == null) {
-                    task.inst = task.sliceFrames <= DISPATCH_SLICE_FRAMES
-                            ? stemPool.acquire()
-                            : new byte[task.sliceFrames * 4];
+                    task.inst = acquireStem(task.sliceFrames);
                 }
-                mask = KaraokeBridge.separateStems(task.window, WINDOW_BYTES, task.outStartInWindow,
-                        task.sliceFrames, wantInst, task.k, task.inst);
+                mask = separate(task, wantInst);
             } catch (Throwable t) {
                 // Never let the worker die with busyHop set: this hop just plays dry.
                 Log.w(TAG, "separateStems threw: " + t);
@@ -257,6 +268,58 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
                 queueLock.notifyAll();
             }
         }
+    }
+
+    /** Worker thread: separates the hop's window into its stem buffers, at 44.1 kHz whatever the stream's rate is. */
+    private int separate(Hop task, boolean wantInst) {
+        if (task.rate == KaraokeResampler.MODEL_RATE) {
+            return KaraokeBridge.separateStems(task.window, WINDOW_BYTES, task.outStartInWindow,
+                    task.sliceFrames, wantInst, task.k, task.inst);
+        }
+        if (resampler == null || resampler.rate != task.rate) {
+            resampler = KaraokeResampler.create(task.rate);
+            if (resampler == null) {
+                Log.w(TAG, "Unsupported sample rate " + task.rate + "; playing dry");
+                return 0;
+            }
+        }
+        if (modelWindow == null) modelWindow = new byte[WINDOW_BYTES];
+        resampler.toModel(task.window, task.window.length / 4, modelWindow, WINDOW_FRAMES);
+        int start = resampler.modelStart(task.outStartInWindow);
+        int frames = resampler.modelEnd(task.outStartInWindow + task.sliceFrames, WINDOW_FRAMES) - start;
+        if (modelK.length < frames * 4) modelK = new byte[frames * 4];
+        if (wantInst && modelI.length < frames * 4) modelI = new byte[frames * 4];
+        int mask = KaraokeBridge.separateStems(modelWindow, WINDOW_BYTES, start, frames, wantInst, modelK,
+                wantInst ? modelI : null);
+        if ((mask & (KaraokeBridge.STEMS_K | KaraokeBridge.STEMS_B)) != 0) {
+            resampler.toStream(modelK, frames, start, task.k, task.outStartInWindow, task.sliceFrames);
+        }
+        if ((mask & KaraokeBridge.STEMS_I) != 0 && task.inst != null) {
+            resampler.toStream(modelI, frames, start, task.inst, task.outStartInWindow, task.sliceFrames);
+        }
+        return mask;
+    }
+
+    private byte[] acquireStem(int frames) {
+        byte[] b = stemPool.acquire();
+        return b.length >= frames * 4 ? b : new byte[frames * 4];
+    }
+
+    /** Playback thread, queues already cleared. */
+    private void applyRate(int newRate) {
+        if (newRate <= 0 || newRate == rate) return;
+        rate = newRate;
+        double scale = (double) newRate / KaraokeResampler.MODEL_RATE;
+        windowFrames = (int) Math.ceil(WINDOW_FRAMES * scale);
+        hopFrames = (int) Math.round(HOP_FRAMES * scale);
+        lookaheadFrames = (int) Math.round(LOOKAHEAD_FRAMES * scale);
+        ringFrames = (int) Math.ceil(RING_FRAMES * scale);
+        ringBytes = ringFrames * 4;
+        sliceFramesAtRate = hopFrames + XFADE_FRAMES;
+        leadFrames = sliceFramesAtRate + lookaheadFrames;
+        windowPool = new BufferPool(windowFrames * 4, POOL_MAX_WINDOWS);
+        stemPool = new BufferPool(sliceFramesAtRate * 4, POOL_MAX_STEMS);
+        dryHistory = null;
     }
 
     /** Worker thread: crossfades hop boundaries and keeps the next boundary's tail. */
@@ -405,7 +468,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         if (pcm16Bytes > 0) {
             int offsetBytes = 0;
             while (offsetBytes < pcm16Bytes) {
-                long neededEnd = nextDispatchStartFrame + DISPATCH_LEAD_FRAMES;
+                long neededEnd = nextDispatchStartFrame + leadFrames;
                 long framesUntil = neededEnd - totalFramesIn;
                 if (framesUntil > 0L) {
                     int takeBytes = (int) Math.min(framesUntil * 4L, (long) (pcm16Bytes - offsetBytes));
@@ -423,7 +486,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             // Start output only once hop k+1 is already on its way, so later hops are computed
             // while the previous one plays. Playback never blocks: if a hop is not back yet, it
             // plays dry and fades in smoothly once ready.
-            if (nextDispatchStartFrame - totalFramesOut < (long) PRIME_HOPS * HOP_FRAMES) {
+            if (nextDispatchStartFrame - totalFramesOut < (long) PRIME_HOPS * hopFrames) {
                 return;
             }
             primed = true;
@@ -440,14 +503,14 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     /** Copies the window that ends at totalFramesIn and queues the hop that starts at nextDispatchStartFrame. */
     private void dispatchHop() {
         long start = nextDispatchStartFrame;
-        nextDispatchStartFrame += HOP_FRAMES;
+        nextDispatchStartFrame += hopFrames;
         if (!hasDispatchSlot(start)) {
             return; // worker far behind: this hop plays dry
         }
         byte[] window = windowPool.acquire();
-        readHistoryWindow(totalFramesIn - WINDOW_FRAMES, WINDOW_FRAMES, window, 0);
+        readHistoryWindow(totalFramesIn - windowFrames, windowFrames, window, 0);
         boolean needInst = KaraokeBridge.needsInstPass();
-        Hop hop = new Hop(generation, start, HOP_FRAMES, DISPATCH_SLICE_FRAMES, DISPATCH_OUT_START,
+        Hop hop = new Hop(generation, rate, start, hopFrames, sliceFramesAtRate, (windowFrames - lookaheadFrames - sliceFramesAtRate),
                 needInst, window, stemPool.acquire(), needInst ? stemPool.acquire() : null);
         enqueueHop(hop);
     }
@@ -459,17 +522,17 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         if (rem <= 0L) {
             return;
         }
-        int frames = (int) Math.min(rem, (long) DISPATCH_LEAD_FRAMES);
+        int frames = (int) Math.min(rem, (long) leadFrames);
         nextDispatchStartFrame = start + frames;
         byte[] window = windowPool.acquire();
-        int historyFrames = WINDOW_FRAMES - LOOKAHEAD_FRAMES;
+        int historyFrames = windowFrames - lookaheadFrames;
         readHistoryWindow(totalFramesIn - historyFrames, historyFrames, window, 0);
-        java.util.Arrays.fill(window, historyFrames * 4, WINDOW_BYTES, (byte) 0);
+        java.util.Arrays.fill(window, historyFrames * 4, window.length, (byte) 0);
         int outStart = historyFrames - frames;
         boolean needInst = KaraokeBridge.needsInstPass();
-        byte[] kBuf = frames <= DISPATCH_SLICE_FRAMES ? stemPool.acquire() : new byte[frames * 4];
-        byte[] iBuf = needInst ? (frames <= DISPATCH_SLICE_FRAMES ? stemPool.acquire() : new byte[frames * 4]) : null;
-        Hop hop = new Hop(generation, start, frames, frames, outStart,
+        byte[] kBuf = acquireStem(frames);
+        byte[] iBuf = needInst ? acquireStem(frames) : null;
+        Hop hop = new Hop(generation, rate, start, frames, frames, outStart,
                 needInst, window, kBuf, iBuf);
         enqueueHop(hop);
     }
@@ -908,6 +971,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     @Override
     public void onFlush() {
         clearQueuesLocked();
+        applyRate(inputAudioFormat != null ? inputAudioFormat.sampleRate : 0);
         totalFramesIn = 0L;
         totalFramesOut = 0L;
         nextDispatchStartFrame = 0L;
@@ -950,17 +1014,17 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
     private void appendToHistory(byte[] src, int off, int lenBytes) {
         if (lenBytes <= 0) return;
         if (dryHistory == null) {
-            dryHistory = new byte[RING_BYTES];
+            dryHistory = new byte[ringBytes];
         }
         int srcPos = off;
         int left = lenBytes;
-        if (left >= RING_BYTES) {
-            srcPos += (left - RING_BYTES);
-            left = RING_BYTES;
+        if (left >= ringBytes) {
+            srcPos += (left - ringBytes);
+            left = ringBytes;
         }
         long startByteGlobal = (totalFramesIn * 4L) + (srcPos - off);
-        int ringPos = (int) (startByteGlobal % RING_BYTES);
-        int first = Math.min(left, RING_BYTES - ringPos);
+        int ringPos = (int) (startByteGlobal % ringBytes);
+        int first = Math.min(left, ringBytes - ringPos);
         System.arraycopy(src, srcPos, dryHistory, ringPos, first);
         if (first < left) {
             System.arraycopy(src, srcPos + first, dryHistory, 0, left - first);
@@ -974,7 +1038,7 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
             for (int i = 0; i < bytesNeeded; i++) dst[dstOff + i] = 0;
             return;
         }
-        long oldestValidFrame = Math.max(0L, totalFramesIn - RING_FRAMES);
+        long oldestValidFrame = Math.max(0L, totalFramesIn - ringFrames);
         int written = 0;
         if (startFrame < oldestValidFrame) {
             int padFrames = (int) Math.min(numFrames, oldestValidFrame - startFrame);
@@ -986,12 +1050,12 @@ public final class KaraokeAudioProcessor extends BaseAudioProcessor {
         }
         if (numFrames <= 0) return;
 
-        int ringBytes = numFrames * 4;
-        int ringPos = (int) ((startFrame * 4L) % RING_BYTES);
-        int first = Math.min(ringBytes, RING_BYTES - ringPos);
+        int wantedBytes = numFrames * 4;
+        int ringPos = (int) ((startFrame * 4L) % ringBytes);
+        int first = Math.min(wantedBytes, ringBytes - ringPos);
         System.arraycopy(dryHistory, ringPos, dst, dstOff + written, first);
-        if (first < ringBytes) {
-            System.arraycopy(dryHistory, 0, dst, dstOff + written + first, ringBytes - first);
+        if (first < wantedBytes) {
+            System.arraycopy(dryHistory, 0, dst, dstOff + written + first, wantedBytes - first);
         }
     }
 

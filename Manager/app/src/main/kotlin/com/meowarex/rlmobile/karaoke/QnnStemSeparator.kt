@@ -48,7 +48,7 @@ class QnnStemSeparator : Closeable {
         private const val INV_32768 = 1f / 32768f
 
         // Denoise batch per backend, from on-device timing (see runSelfTest "denoise" entries).
-        // QNN: the A16W16 models have a fixed batch of 1 (SM8735: f(x) + f(-x) as two calls, ~145 ms each).
+        // QNN: the quantized models have a fixed batch of 1 (SM8735: f(x) + f(-x) as two calls, ~145 ms each).
         private const val QNN_DENOISE_BATCH = 1
         private const val NNAPI_DENOISE_BATCH = 1
 
@@ -167,7 +167,6 @@ class QnnStemSeparator : Closeable {
     private var inputScratch = FloatArray(0)
     private var outputScratch = FloatArray(0)
     private var denoiseFxScratch = FloatArray(0) // f(x) while a batch-1 session runs f(-x)
-    private var zeroBiasScratch = FloatArray(0)
     private var inputName = "input"
     private var outputName = "output"
 
@@ -199,7 +198,7 @@ class QnnStemSeparator : Closeable {
             val modelFile = ModelCatalog.resolveModelFile(context, normalized)
             if (!modelFile.exists() || modelFile.length() <= 1_000_000L) {
                 val msg = if (ModelCatalog.hasLegacyFp32Model(context, normalized)) {
-                    "Outdated FP32 model — re-download QNN A16W16 in Manager"
+                    "Outdated FP32 model — re-download it in Manager"
                 } else {
                     "Model not installed ($normalized)"
                 }
@@ -208,7 +207,7 @@ class QnnStemSeparator : Closeable {
                 return false
             }
             if (!ModelCatalog.isUsableModelFile(context, modelFile)) {
-                val msg = "Unquantized FP32 model (${modelFile.length() / (1024 * 1024)} MB) is unsupported on-device — re-download QNN A16W16 in Manager"
+                val msg = "Unquantized FP32 model (${modelFile.length() / (1024 * 1024)} MB) is unsupported on-device — re-download it in Manager"
                 lastLoadError = msg
                 Log.w(TAG, "$msg: ${modelFile.absolutePath}")
                 return false
@@ -246,10 +245,7 @@ class QnnStemSeparator : Closeable {
                 lastLoadError = "Failed allocating tensors for '${spec.mode}'"
                 return false
             }
-            calibrateZeroBiasLocked(
-                created.first, spec,
-                isLegacyA16W8 = backend.kind == KaraokeBackendKind.QNN_HTP && modelFile.length() < 20_000_000L
-            )
+            warmUpLocked(created.first, spec)
             Log.i(TAG, "Loaded MDX-NET '${spec.mode}' (${modelFile.length() / (1024 * 1024)} MB) on $activeProvider (${backend.vendor} ${backend.socModel}, shape=[$batch,4,${spec.dimF},${spec.dimT}], n_fft=${spec.nFft})")
             return true
         }
@@ -261,7 +257,7 @@ class QnnStemSeparator : Closeable {
         } catch (_: Throwable) {
             null
         }
-        // The QNN A16W16 QDQ models are exported with batch fixed at 1, so only NNAPI (FP32, dynamic batch) can use 2
+        // The QNN QDQ models are exported with batch fixed at 1, so only NNAPI (FP32, dynamic batch) can use 2
         if ((override == 1 || override == 2) && kind == KaraokeBackendKind.NNAPI) return override
         return when (kind) {
             KaraokeBackendKind.QNN_HTP -> QNN_DENOISE_BATCH
@@ -469,25 +465,13 @@ class QnnStemSeparator : Closeable {
         return ro
     }
 
-    private fun calibrateZeroBiasLocked(
-        sess: OrtSession,
-        spec: MdxModelSpec,
-        isLegacyA16W8: Boolean
-    ) {
-        val tensorLen = 4 * spec.dimF * spec.dimT
+    /** One run on silence, so the first real hop does not pay for the NPU's start-up. */
+    private fun warmUpLocked(sess: OrtSession, spec: MdxModelSpec) {
         try {
             inputScratch.fill(0f)
-            runModelLocked(sess, loadedBatch * tensorLen)
-            var maxBias = 0f
-            for (i in 0 until tensorLen) {
-                val av = abs(outputScratch[i])
-                if (av > maxBias) maxBias = av
-            }
-            zeroBiasScratch = if (isLegacyA16W8 && maxBias > 0.25f) outputScratch.copyOf(tensorLen) else FloatArray(0)
-            Log.i(TAG, "Calibrated QNN-HTP zero-bias for '${spec.mode}' (max=${"%.4f".format(maxBias)}, subtract=${zeroBiasScratch.isNotEmpty()})")
+            runModelLocked(sess, loadedBatch * 4 * spec.dimF * spec.dimT)
         } catch (t: Throwable) {
-            zeroBiasScratch = FloatArray(0)
-            Log.w(TAG, "Zero-bias calibration failed for '${spec.mode}': ${t.message}")
+            Log.w(TAG, "Warm-up run failed for '${spec.mode}': ${t.message}")
         }
     }
 
@@ -683,11 +667,6 @@ class QnnStemSeparator : Closeable {
         } else {
             runModelLocked(sess, len)
             lastRunCount = 1
-            if (zeroBiasScratch.size == len) {
-                for (i in 0 until len) {
-                    outputScratch[i] -= zeroBiasScratch[i]
-                }
-            }
         }
 
         val tIstft0 = System.nanoTime()
@@ -710,6 +689,7 @@ class QnnStemSeparator : Closeable {
 
         val comp = spec.compensate
         val primaryIsVocals = spec.primaryStem.equals("Vocals", ignoreCase = true)
+        // Reuses the start of the overlap-add buffers: index i is only written after pIdx >= i was read
         for (i in 0 until safeOutFrames) {
             val inIdx = safeOutStart + i
             val pIdx = halfFft + inIdx
@@ -720,8 +700,14 @@ class QnnStemSeparator : Closeable {
             val outL = if (primaryIsVocals) (stereoPcm16In[inIdx * 2] * INV_32768 - stemL) else stemL
             val outR = if (primaryIsVocals) (stereoPcm16In[inIdx * 2 + 1] * INV_32768 - stemR) else stemR
 
-            instPcm16Out[i * 2] = (outL * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
-            instPcm16Out[i * 2 + 1] = (outR * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+            olaOutL[i] = outL
+            olaOutR[i] = outR
+        }
+        val gains = PeakLimiter.gains(olaOutL, olaOutR, safeOutFrames)
+        for (i in 0 until safeOutFrames) {
+            val g = (gains?.get(i) ?: 1f) * 32767f
+            instPcm16Out[i * 2] = (olaOutL[i] * g).roundToInt().coerceIn(-32768, 32767).toShort()
+            instPcm16Out[i * 2 + 1] = (olaOutR[i] * g).roundToInt().coerceIn(-32768, 32767).toShort()
         }
 
         return@synchronized true
@@ -941,7 +927,6 @@ class QnnStemSeparator : Closeable {
         inputScratch = FloatArray(0)
         outputScratch = FloatArray(0)
         denoiseFxScratch = FloatArray(0)
-        zeroBiasScratch = FloatArray(0)
         inputFloatBuffer = null
         outputFloatBuffer = null
         loadedBatch = 1

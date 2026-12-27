@@ -23,8 +23,13 @@ object ManifestPatcher {
     private const val WAZE_ACTION_INIT = "com.waze.sdk.audio.ACTION_INIT"
     // Pebble & Karaoke bridges bind to the Manager
     private const val MANAGER_PACKAGE = "com.meowarex.rlmobile"
-    private const val MANAGER_QNN_PACKAGE = "com.meowarex.rlmobile.qnn"
-    private const val MANAGER_NNAPI_PACKAGE = "com.meowarex.rlmobile.nnapi"
+
+    // This fork's Manager, and its package names before it had its own. Same list as KaraokeBridge.java
+    private val KARAOKE_MANAGER_PACKAGES = listOf(
+        "com.itzzexcel.rlmobile",
+        "com.meowarex.rlmobile.qnn",
+        "com.meowarex.rlmobile.nnapi",
+    )
 
     fun patchManifest(
         manifestBytes: ByteArray,
@@ -96,8 +101,7 @@ object ManifestPatcher {
                             "queries" -> object : NodeVisitor(nv) {
                                 private var hasWazePackage = false
                                 private var hasManagerPackage = false
-                                private var hasQnnManagerPackage = false
-                                private var hasNnapiManagerPackage = false
+                                private val missingKaraokeManagers = KARAOKE_MANAGER_PACKAGES.toMutableList()
 
                                 override fun child(ns: String?, name: String): NodeVisitor {
                                     val visitor = super.child(ns, name)
@@ -117,12 +121,7 @@ object ManifestPatcher {
                                                 if (name == "name" && value == MANAGER_PACKAGE) {
                                                     hasManagerPackage = true
                                                 }
-                                                if (name == "name" && value == MANAGER_QNN_PACKAGE) {
-                                                    hasQnnManagerPackage = true
-                                                }
-                                                if (name == "name" && value == MANAGER_NNAPI_PACKAGE) {
-                                                    hasNnapiManagerPackage = true
-                                                }
+                                                if (name == "name") missingKaraokeManagers.remove(value)
                                                 super.attr(ns, name, resourceId, type, value)
                                             }
                                         }
@@ -156,26 +155,14 @@ object ManifestPatcher {
                                             end()
                                         }
                                     }
-                                    if (!hasQnnManagerPackage) {
+                                    for (manager in missingKaraokeManagers) {
                                         super.child(null, "package").apply {
                                             attr(
                                                 ANDROID_NAMESPACE,
                                                 "name",
                                                 android.R.attr.name,
                                                 TYPE_STRING,
-                                                MANAGER_QNN_PACKAGE,
-                                            )
-                                            end()
-                                        }
-                                    }
-                                    if (!hasNnapiManagerPackage) {
-                                        super.child(null, "package").apply {
-                                            attr(
-                                                ANDROID_NAMESPACE,
-                                                "name",
-                                                android.R.attr.name,
-                                                TYPE_STRING,
-                                                MANAGER_NNAPI_PACKAGE,
+                                                manager,
                                             )
                                             end()
                                         }

@@ -25,6 +25,7 @@ class PatchManifestLoader(
     private val json: Json,
     private val releases: RLReleasesService,
     private val downloader: KtorDownloadManager,
+    private val bundled: BundledPatches,
 ) {
     // Home and patch options can grab the same zip
     private val downloadLock = Mutex()
@@ -46,9 +47,7 @@ class PatchManifestLoader(
 
     /** Patch list from the latest release */
     suspend fun latestRelease(): List<PatchSpec>? = try {
-        releases.getReleases().getOrThrow()
-            .latestWith(RLReleasesService.PATCHES_ZIP)
-            ?.let { fromRelease(it) }
+        if (bundled.info != null) fromZip(bundled.file()) else fromRelease(releases.getCompatibleRelease())
     } catch (t: Throwable) {
         Log.w(BuildConfig.TAG, "Failed to load latest release manifest", t)
         null
@@ -64,6 +63,8 @@ class PatchManifestLoader(
 
     /** Patch list for a version, local first then site */
     suspend fun forPatchesVersion(version: SemVer, online: Boolean): List<PatchSpec>? {
+        if (bundled.info?.patchesVersion == version) fromZip(bundled.file())?.let { return it }
+
         val local = listOf(
             paths.patchingDownloadDir.resolve("patches/$version.zip"),
             paths.cacheDownloadDir.resolve("patches/$version.zip"),

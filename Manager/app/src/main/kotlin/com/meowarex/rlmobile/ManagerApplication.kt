@@ -54,6 +54,7 @@ class ManagerApplication : Application() {
             modules(module {
                 singleOf(::HttpService)
                 singleOf(::RLReleasesService)
+                singleOf(::ForkReleasesService)
                 singleOf(::GitCafeService)
                 singleOf(::ApkPureService)
             })
@@ -75,6 +76,7 @@ class ManagerApplication : Application() {
             modules(module {
                 single { providePreferences() }
                 singleOf(::PathManager)
+                singleOf(::BundledPatches)
                 singleOf(::PatchManifestLoader)
                 singleOf(::InstallerManager)
                 singleOf(::OverlayManager)

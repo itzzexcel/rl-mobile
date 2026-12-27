@@ -1,6 +1,8 @@
 @file:Suppress("UnstableApiUsage")
 
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
@@ -21,6 +23,52 @@ val gitHasLocalCommits = gitCurrentBranch?.let { branch ->
 } ?: false
 val gitHasHasLocalChanges = providers.execIgnoreCode("git", "status", "-s").isNotEmpty()
 
+/**
+ * Snapdragon needs the QNN build of ONNX Runtime; Exynos and Tensor need the stock one, which has NNAPI. Their
+ * Java classes are identical but their native libraries have the same names, so the stock ones are added here
+ * under other names and karaoke/OrtRuntime.kt picks one at runtime.
+ */
+abstract class ExtractNnapiRuntime : DefaultTask() {
+    @get:InputFiles
+    abstract val aar: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun extract() {
+        val dir = outputDir.get().dir("arm64-v8a").asFile.apply { mkdirs() }
+        ZipFile(aar.singleFile).use { zip ->
+            for ((from, to) in listOf(
+                "libonnxruntime.so" to "libkaraoke_ort_nnapi.so",
+                "libonnxruntime4j_jni.so" to "libkaraoke_ort4j_nnapi.so",
+            )) {
+                zip.getInputStream(zip.getEntry("jni/arm64-v8a/$from")).use { input ->
+                    dir.resolve(to).outputStream().use(input::copyTo)
+                }
+            }
+        }
+    }
+}
+
+val nnapiRuntime: Configuration by configurations.creating { isTransitive = false }
+val extractNnapiRuntime = tasks.register<ExtractNnapiRuntime>("extractNnapiRuntime") { aar.from(nnapiRuntime) }
+
+// Fork identity. Raise forkBuild for every release: the Manager compares it with the "-karaoke.<n>" release tags
+val forkBuild = 7
+
+// Signing key of this fork, kept outside the repo: storeFile, storePassword, keyAlias, keyPassword
+val forkSigning = Properties().apply {
+    val file = File(System.getProperty("user.home"), ".rl-mobile/signing.properties")
+    if (file.exists()) file.inputStream().use(::load)
+}
+fun signingValue(env: String, key: String): String? =
+    System.getenv(env)?.takeIf { it.isNotEmpty() } ?: forkSigning.getProperty(key)
+
+// The TIDAL version the bundled karaoke patches were checked against. Not read from patches/data.json on purpose:
+// an upstream merge changes that file. Only edit this after scripts/check_tidal_compat.py passes.
+val verifiedTidalVersion = 10017
+
 android {
     namespace = "com.meowarex.rlmobile"
     // 37 is required to compile against compose 1.12.x. targetSdk deliberately stays at 36 —
@@ -31,6 +79,7 @@ android {
     compileSdkMinor = 1
 
     defaultConfig {
+        applicationId = "com.itzzexcel.rlmobile"
         minSdk = 24
         targetSdk = 36
         versionCode = 20400
@@ -48,6 +97,10 @@ android {
         // Releases live here now <3
         buildConfigField("String", "RELEASES_URL", "\"https://mobile.release.radiant-lyrics.org\"")
 
+        buildConfigField("String", "FORK_REPO", "\"itzzexcel/rl-mobile\"")
+        buildConfigField("int", "FORK_BUILD", "$forkBuild")
+        buildConfigField("int", "VERIFIED_TIDAL_VERSION", "$verifiedTidalVersion")
+
         buildConfigField("Boolean", "RELEASE", isRelease.toString())
         buildConfigField("String", "GIT_BRANCH", "\"$gitCurrentBranch\"")
         buildConfigField("String", "GIT_COMMIT", "\"$gitLatestCommit\"")
@@ -61,39 +114,22 @@ android {
             enableV2Signing = true
             enableV3Signing = true
             enableV4Signing = true
-            keyAlias = System.getenv("SIGNING_KEY_ALIAS")
-            keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
-            storeFile = System.getenv("SIGNING_STORE_FILE")?.let(::File)
-            storePassword = System.getenv("SIGNING_STORE_PASSWORD")
-        }
-    }
-
-    // QNN (Qualcomm Snapdragon) and NNAPI (Samsung Exynos / Google Tensor) need different ONNX Runtime
-    // AARs that ship the same libonnxruntime.so + Java classes, so they cannot share one APK.
-    flavorDimensions += "npu"
-    productFlavors {
-        create("qnn") {
-            dimension = "npu"
-            isDefault = true
-        }
-        create("nnapi") {
-            dimension = "npu"
-            applicationIdSuffix = ".nnapi"
-            versionNameSuffix = "-nnapi"
-            // Exynos / Tensor phones are all arm64; drops the armeabi-v7a and x86_64 ORT libs (~40 MB)
-            ndk { abiFilters += "arm64-v8a" }
+            keyAlias = signingValue("SIGNING_KEY_ALIAS", "keyAlias")
+            keyPassword = signingValue("SIGNING_KEY_PASSWORD", "keyPassword")
+            storeFile = signingValue("SIGNING_STORE_FILE", "storeFile")?.let(::File)
+            storePassword = signingValue("SIGNING_STORE_PASSWORD", "storePassword")
         }
     }
 
     buildTypes {
         val isRelease = System.getenv("RELEASE")?.toBoolean() ?: false
-        val hasReleaseSigning = System.getenv("SIGNING_STORE_PASSWORD")?.isNotEmpty() == true
+        val hasReleaseSigning = signingValue("SIGNING_STORE_PASSWORD", "storePassword") != null
 
         if (isRelease && !hasReleaseSigning)
             error("Missing keystore in a release workflow!")
 
         debug {
-            applicationIdSuffix = ".qnn"
+            applicationIdSuffix = ".debug"
         }
 
         release {
@@ -114,9 +150,10 @@ android {
     }
 
     androidComponents {
-        // Flavor suffix + debug suffix would give ".nnapi.qnn"; keep nnapiDebug as plain ".nnapi"
-        onVariants(selector().withFlavor("npu" to "nnapi").withBuildType("debug")) {
-            it.applicationId.set("com.meowarex.rlmobile.nnapi")
+        onVariants {
+            it.sources.jniLibs?.addGeneratedSourceDirectory(extractNnapiRuntime, ExtractNnapiRuntime::outputDir)
+            // Later than any upstream versionCode, and higher with every fork build
+            it.outputs.forEach { out -> out.versionCode.set(out.versionCode.get() * 100 + forkBuild) }
         }
         onVariants(selector().withBuildType("release")) {
             it.packaging.resources.excludes.apply {
@@ -260,8 +297,8 @@ dependencies {
     implementation(libs.compose.shimmer)
     implementation(libs.libsu)
     implementation(libs.zip)
-    "qnnImplementation"(libs.onnxruntime.android.qnn)
-    "nnapiImplementation"(libs.onnxruntime.android)
+    implementation(libs.onnxruntime.android.qnn)
+    nnapiRuntime(variantOf(libs.onnxruntime.android) { artifactType("aar") })
 
     testImplementation("junit:junit:4.13.2")
 

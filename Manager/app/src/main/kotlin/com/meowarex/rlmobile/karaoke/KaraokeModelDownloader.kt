@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Downloads the karaoke model this phone needs and shows it as a progress notification.
  *
- * The format follows the SoC ([KaraokeBackend]): QNN A16W16 for Snapdragon, original FP32 for NNAPI
+ * The format follows the SoC ([KaraokeBackend]): QNN A16W8 for Snapdragon, original FP32 for NNAPI
  * (Exynos / Tensor); unsupported SoCs download nothing. Used by the Manager UI, the local server and the
  * `:karaoke` relay, which starts it on its own when patched TIDAL asks for a model that is missing. A file lock
  * keeps the two processes from fetching the same file at once. In the main process a dataSync foreground

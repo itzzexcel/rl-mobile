@@ -32,5 +32,8 @@ tools/kawarp-agsl
 # API creds
 .env
 
+# Patches with the API creds filled in, only made by CI
+Manager/app/src/main/assets/bundled-patches.*
+
 # Release site tooling
 node_modules/

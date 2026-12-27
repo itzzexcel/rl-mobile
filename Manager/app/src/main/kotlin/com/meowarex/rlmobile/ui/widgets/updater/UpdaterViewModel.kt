@@ -13,16 +13,14 @@ import com.meowarex.rlmobile.installers.InstallerResult
 import com.meowarex.rlmobile.manager.InstallerManager
 import com.meowarex.rlmobile.manager.download.IDownloadManager
 import com.meowarex.rlmobile.manager.download.KtorDownloadManager
-import com.meowarex.rlmobile.network.services.RLReleasesService
-import com.meowarex.rlmobile.network.utils.SemVer
-import com.meowarex.rlmobile.network.utils.getOrThrow
+import com.meowarex.rlmobile.network.services.ForkReleasesService
 import com.meowarex.rlmobile.util.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.system.exitProcess
 
 class UpdaterViewModel(
-    private val releases: RLReleasesService,
+    private val forkReleases: ForkReleasesService,
     private val downloader: KtorDownloadManager,
     private val installers: InstallerManager,
     private val application: Application,
@@ -54,7 +52,7 @@ class UpdaterViewModel(
             return@launchIO
 
         try {
-            fetchInfo(force)
+            fetchInfo()
         } catch (t: Throwable) {
             Log.e(BuildConfig.TAG, "Failed to check for updates!", t)
             mainThread { application.showToast(R.string.updater_check_fail) }
@@ -147,30 +145,22 @@ class UpdaterViewModel(
         }
     }
 
-    // Newest manager.apk on the release site
-    private suspend fun fetchInfo(force: Boolean = false) {
+    // Newest Manager in this fork's releases
+    private suspend fun fetchInfo() {
         Log.d(BuildConfig.TAG, "Checking for updates...")
 
-        val currentVersion = SemVer.parseOrNull(BuildConfig.VERSION_NAME)
-            ?: throw Error("Failed to parse current app version")
-
-        val release = releases.getReleases(force).getOrThrow()
-            .latestWith(RLReleasesService.MANAGER_APK)
-            ?: return
-        val version = release.semVer ?: return
-        val apkUrl = release.url(RLReleasesService.MANAGER_APK)
-
-        // Check if currently installed version is greater
-        if (currentVersion >= version) {
+        val update = forkReleases.findUpdate()
+        if (update == null) {
             Log.d(BuildConfig.TAG, "Already updated to latest version!")
             return
         }
 
-        Log.d(BuildConfig.TAG, "Found an update! $version $apkUrl")
-        val newVersion = version.toString()
+        val newVersion = update.version
+        val apkUrl = update.apkUrl
+        Log.d(BuildConfig.TAG, "Found an update! $newVersion $apkUrl")
         mainThread {
             val alreadyKnown = targetVersion == newVersion
-            targetReleaseUrl = RLReleasesService.SITE_URL
+            targetReleaseUrl = ForkReleasesService.SITE_URL
             targetVersion = newVersion
             targetApkUrl = apkUrl
             // Only pops up by itself on release builds

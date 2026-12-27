@@ -21,7 +21,7 @@
 .method constructor <init>()V
     .registers 1
 
-    .line 110
+    .line 114
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
     return-void
@@ -32,43 +32,43 @@
 .method public onServiceConnected(Landroid/content/ComponentName;Landroid/os/IBinder;)V
     .registers 5
 
-    .line 113
+    .line 117
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetLOCK()Ljava/lang/Object;
 
     move-result-object v0
 
     monitor-enter v0
 
-    .line 114
+    .line 118
     :try_start_5
     invoke-static {p2}, Lradiant/KaraokeBridge;->-$$Nest$sfputserviceBinder(Landroid/os/IBinder;)V
 
-    .line 115
+    .line 119
     const/4 p2, 0x0
 
     invoke-static {p2}, Lradiant/KaraokeBridge;->-$$Nest$sfputstatusFresh(Z)V
 
-    .line 116
+    .line 120
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetLOCK()Ljava/lang/Object;
 
     move-result-object p2
 
     invoke-virtual {p2}, Ljava/lang/Object;->notifyAll()V
 
-    .line 117
+    .line 121
     monitor-exit v0
     :try_end_14
     .catchall {:try_start_5 .. :try_end_14} :catchall_38
 
-    .line 118
+    .line 122
     const/4 p2, 0x1
 
     invoke-static {p2}, Lradiant/KaraokeBridge;->-$$Nest$sfputshmStale(Z)V
 
-    .line 119
+    .line 123
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$smqueryStatusAsync()V
 
-    .line 120
+    .line 124
     const-string p2, "RLKaraokeBridge"
 
     invoke-virtual {p1}, Landroid/content/ComponentName;->flattenToShortString()Ljava/lang/String;
@@ -95,10 +95,10 @@
 
     invoke-static {p2, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
-    .line 121
+    .line 125
     return-void
 
-    .line 117
+    .line 121
     :catchall_38
     move-exception p1
 
@@ -113,25 +113,25 @@
 .method public onServiceDisconnected(Landroid/content/ComponentName;)V
     .registers 6
 
-    .line 127
+    .line 131
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetLOCK()Ljava/lang/Object;
 
     move-result-object p1
 
     monitor-enter p1
 
-    .line 128
+    .line 132
     const/4 v0, 0x0
 
     :try_start_6
     invoke-static {v0}, Lradiant/KaraokeBridge;->-$$Nest$sfputserviceBinder(Landroid/os/IBinder;)V
 
-    .line 129
+    .line 133
     const/4 v0, 0x0
 
     invoke-static {v0}, Lradiant/KaraokeBridge;->-$$Nest$sfputstatusFresh(Z)V
 
-    .line 130
+    .line 134
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetenabled()Z
 
     move-result v1
@@ -148,43 +148,43 @@
 
     move v0, v2
 
-    .line 131
+    .line 135
     :cond_1b
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetboundContext()Landroid/content/Context;
 
     move-result-object v1
 
-    .line 132
+    .line 136
     invoke-static {}, Lradiant/KaraokeBridge;->-$$Nest$sfgetLOCK()Ljava/lang/Object;
 
     move-result-object v3
 
     invoke-virtual {v3}, Ljava/lang/Object;->notifyAll()V
 
-    .line 133
+    .line 137
     monitor-exit p1
     :try_end_27
     .catchall {:try_start_6 .. :try_end_27} :catchall_45
 
-    .line 134
+    .line 138
     invoke-static {v2}, Lradiant/KaraokeBridge;->-$$Nest$sfputshmStale(Z)V
 
-    .line 135
+    .line 139
     const-string p1, "Idle"
 
     invoke-static {p1}, Lradiant/KaraokeBridge;->-$$Nest$sfputlastProvider(Ljava/lang/String;)V
 
-    .line 136
+    .line 140
     if-eqz v0, :cond_44
 
-    .line 137
+    .line 141
     const-string p1, "RLKaraokeBridge"
 
     const-string v0, "KaraokeRelayService disconnected unexpectedly; tripping circuit breaker"
 
     invoke-static {p1, v0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
-    .line 138
+    .line 142
     if-eqz v1, :cond_3b
 
     goto :goto_3f
@@ -199,11 +199,11 @@
 
     invoke-static {v1, p1}, Lradiant/KaraokeBridge;->-$$Nest$smtripCircuitBreaker(Landroid/content/Context;Ljava/lang/String;)V
 
-    .line 141
+    .line 145
     :cond_44
     return-void
 
-    .line 133
+    .line 137
     :catchall_45
     move-exception v0
 
