@@ -20,6 +20,8 @@ final class BeatScene {
     private static final float SCALE = 0.125f;
     /** Spread of the blur, in screen widths. {@link BeatLook} adapts it to the cover. */
     private static final float BLUR = 0.155f;
+    /** Average colour of what is on screen. Smooth Lyrics matches its text to it. */
+    public static volatile float[] shade;
     private static final long FADE_NS = 900_000_000L;
 
     /** Lengths are in screen widths. */
@@ -96,6 +98,10 @@ final class BeatScene {
         "uniform float3 uLook;\n" +
         // Many colours, and the ceiling for them
         "uniform float2 uMany;\n" +
+        // Brightness of the finished picture, and how much of the foot's shade stays
+        "uniform float2 uLevel;\n" +
+        // How far greys lean to the average colour, extra contrast and the brightness that it turns around
+        "uniform float3 uDepth;\n" +
         "half4 main(float2 p) {\n" +
         "  float tall = uSize.y / uSize.x;\n" +
         "  float2 q = p / uSize.x;\n" +
@@ -114,7 +120,7 @@ final class BeatScene {
         "  float rich = min(mix(mix(mix(1.6, 2.6, vivid), 1.0, calm), full, uMany.x), max(1.0 - uMany.x, 0.97 * grey / max(grey - least, 0.001)));\n" +
         "  float3 strong = max(mix(float3(grey), col, rich), 0.0);\n" +
         // Only real colour gets richer. Greys lean to the average colour: a hint of green in them looked wrong
-        "  float3 plain = grey * mix(float3(1.0), uMean / max(dot(uMean, luma), 0.02), 0.40);\n" +
+        "  float3 plain = max(grey * mix(float3(1.0), uMean / max(dot(uMean, luma), 0.02), uDepth.x), 0.0);\n" +
         "  col = mix(plain, strong, mix(max(vivid, smoothstep(0.02, 0.30, hue)), 1.0, uMany.x));\n" +
         "  vivid *= 1.0 - uMany.x;\n" +
         "  float lit = max(col.r, max(col.g, col.b));\n" +
@@ -127,13 +133,16 @@ final class BeatScene {
         "  float room = mix(0.16, 0.19, vivid);\n" +
         "  float over = max(0.0, top - knee) / room;\n" +
         "  col *= (min(top, knee) + room * over / (1.0 + over)) / max(top, 0.001);\n" +
+        // Shadows get much deeper and lights only a little lighter, or they would look like lamps
+        "  float at = dot(col, luma) / uDepth.z;\n" +
+        "  col *= at < 1.0 ? pow(max(at, 0.12), uDepth.y) : 1.0 + 0.6 * uDepth.y * (1.0 - exp(1.0 - at));\n" +
         // A beat in Apple Music, filmed and overlaid: a veil of light, uneven over the screen and stronger at the top
         "  float2 da = q - float2(0.58, tall * 0.27);\n" +
         "  float beat = uLight * (mix(1.0, 0.45, q.y / tall) + 0.75 * exp(-dot(da, da) * 3.0));\n" +
         "  col = col * (1.0 + 0.05 * beat) + 0.018 * beat * (0.5 + 0.5 * uMean / max(max(uMean.r, max(uMean.g, uMean.b)), 0.02));\n" +
         // Apple shades the foot of those same covers less
         "  float foot = mix(0.52, 0.40, vivid) * (1.0 - 0.32 * uLook.x) * (1.0 - 0.81 * uLook.y);\n" +
-        "  col *= 1.0 - foot * smoothstep(0.42, 1.05, q.y / tall);\n" +
+        "  col *= uLevel.x * (1.0 - uLevel.y * foot * smoothstep(0.42, 1.05, q.y / tall));\n" +
         "  col += (fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;\n" +
         "  return half4(half3(clamp(col, 0.0, 1.0)), 1.0);\n" +
         "}\n";
@@ -219,6 +228,9 @@ final class BeatScene {
         grade.setFloatUniform("uMean", shown.mean[0], shown.mean[1], shown.mean[2]);
         grade.setFloatUniform("uLook", shown.light, shown.one, shown.dark);
         grade.setFloatUniform("uMany", shown.many, shown.ceiling);
+        shade = shown.shade;
+        grade.setFloatUniform("uDepth", shown.lean, shown.deep, shown.pivot);
+        grade.setFloatUniform("uLevel", shown.gain, shown.foot);
         grade.setFloatUniform("uSize", w, h);
         grade.setFloatUniform("uLight", beat);
         target.setRenderEffect(RenderEffect.createRuntimeShaderEffect(grade, "content"));

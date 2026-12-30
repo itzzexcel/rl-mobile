@@ -154,6 +154,9 @@ public final class BeatHarness {
         check(hard.blur > 1.3f && pink.blur == 1f && white.blur == 1f, "blur does not follow the contrast");
         check(many.many == 1f && many.blur == 1.5f && many.ceiling <= 1f, "many colours not recognised");
         check(white.many == 0f && black.many == 0f && pink.many == 0f && hard.many == 0f, "colours seen where there are none");
+        check(tuned.gain == 1f && tuned.foot == 1f && tuned.deep == 0f && tuned.lean == 0.4f, "tuned cover changes its brightness: " + tuned.gain);
+        check(black.deep > 1f && white.deep < 0.5f && white.lean == 0.4f, "contrast does not follow the cover");
+        check(white.gain < 1f && black.gain < 1f && black.gain >= 0.35f && white.foot < 0.5f, "brightness does not follow the cover");
         BeatLook half = black.towards(white, 0.5f);
         check(Math.abs(half.light - 0.5f) < 1e-6 && Math.abs(half.dark - 0.5f) < 1e-6, "covers do not blend");
     }

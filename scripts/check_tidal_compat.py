@@ -3,7 +3,8 @@
 
     python scripts/check_tidal_compat.py path/to/tidal.apk
 
-Covers Manager/app/src/main/assets/karaoke-patch, beat-pulse-patch, nothing-mode-patch and avrcp-seek-patch only:
+Covers Manager/app/src/main/assets/karaoke-patch, beat-pulse-patch, smooth-lyrics-patch, discord-presence-patch, nothing-mode-patch
+and avrcp-seek-patch only:
   1. every hunk still finds its context, using the same exact-line search as SmaliPatchStep.kt;
   2. every class, method and field that the injected smali uses still exists in the APK. Obfuscated
      names (w10/u1, yl0/a...) change between TIDAL versions, and a missing one patches cleanly but
@@ -29,7 +30,10 @@ import zipfile
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parent.parent / "Manager/app/src/main/assets"
-PATCH_DIRS = [("karaoke-patch", False), ("beat-pulse-patch", True), ("nothing-mode-patch", True), ("avrcp-seek-patch", True)]  # (directory, optional)
+PATCH_DIRS = [("karaoke-patch", False), ("beat-pulse-patch", True), ("smooth-lyrics-patch", True), ("discord-presence-patch", True), ("nothing-mode-patch", True), ("avrcp-seek-patch", True)]  # (directory, optional)
+# Patches of upstream's that one of ours goes on top of
+UPSTREAM = Path(__file__).resolve().parent.parent / "patches"
+ON_TOP_OF = {"smooth-lyrics-patch": ["lyrics-rl-api-render.patch"]}
 # Provided by Android itself. android/support/ and androidx/ ship inside the APK, so they are checked.
 FRAMEWORK = re.compile(r"L(java|javax|dalvik|android(?!/support/)|org/json|org/xml|org/w3c)/")
 MEMBER = re.compile(r"(\[*L[^;\s]+;)->([^\s(:]+)(\([^)\s]*\)[^\s,}]+|:[^\s,}]+)")
@@ -269,6 +273,12 @@ def main():
             disassemble(app, {cls for _, files in patches for cls, _ in files}, out)
 
             problems, notes, contents = [], [], {}
+            for name in ON_TOP_OF.get(directory, []):
+                for cls, hunks in parse_patch((UPSTREAM / name).read_text("utf-8")):
+                    path = out / "smali" / f"{cls[1:-1]}.smali"
+                    if path.exists():
+                        lines = contents.setdefault(cls, path.read_text("utf-8").splitlines())
+                        problems += [f"{name}: {cls} {e}" for e in apply_hunks(lines, hunks)[0]]
             for name, files in patches:
                 for cls, hunks in files:
                     path = out / "smali" / f"{cls[1:-1]}.smali"
@@ -283,7 +293,14 @@ def main():
             added = [(name, "\n".join(l for _, hunks in files for _, _, new in hunks for l in new))
                      for name, files in patches]
             own = {f"Lradiant/{name.removesuffix('.smali')};" for name, _ in smali}
-            missing, checked = missing_references(app, smali + added, own)
+            upstream = {}
+            if directory in ON_TOP_OF:
+                upstream = {f"Lradiant/{p.stem};": p.read_text("utf-8") for p in (UPSTREAM / "extension/radiant").glob("*.smali")}
+                for owner, name, rest in sorted(set(MEMBER.findall("\n".join(t for _, t in smali)))):
+                    if owner in upstream and owner not in own and not re.search(
+                            r"^\.(?:method|field) .*(?<![\w$])" + re.escape(name + rest) + r"(?![\w;])", upstream[owner], re.M):
+                        problems.append(f"missing {owner}->{name}{rest} in upstream's patches")
+            missing, checked = missing_references(app, smali + added, own | upstream.keys())
             problems += [f"missing {n}  (used by {', '.join(sorted(u))})" for n, u in sorted(missing.items())]
 
             status = "OK" if not problems else "WARNING (optional, will be skipped)" if optional else "BROKEN"

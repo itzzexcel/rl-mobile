@@ -268,6 +268,100 @@ val BEAT_PULSE_PATCH_SPEC = PatchSpec(
     ),
 )
 
+const val SMOOTH_LYRICS_PATCH_ID = "smooth-lyrics"
+
+val SMOOTH_LYRICS_PATCH_SPEC = PatchSpec(
+    id = SMOOTH_LYRICS_PATCH_ID,
+    order = 997,
+    title = "Smooth Lyrics",
+    description = "Draws Radiant's syllable lyrics at your screen's full refresh rate. Replaces Rising Words and Lyrics Glow while Syllable sync is on.",
+    defaultEnabled = true,
+    category = PatchSpec.CATEGORY_PATCH,
+    advancedOptions = listOf(
+        OptionSpec.Slider(
+            key = "edge",
+            title = "Edge Softness",
+            description = "How wide the light's edge is as it runs through the words",
+            default = 100f,
+            min = 0f,
+            max = 200f,
+            steps = 19,
+            displayAsPercent = true,
+            token = "RL_SMOOTH_EDGE",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Slider(
+            key = "lift",
+            title = "Word Lift",
+            description = "How far words rise as they are sung, and how much held notes swell",
+            default = 100f,
+            min = 0f,
+            max = 200f,
+            steps = 19,
+            displayAsPercent = true,
+            token = "RL_SMOOTH_LIFT",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Slider(
+            key = "glow",
+            title = "Held Note Glow",
+            description = "How strongly held notes glow",
+            default = 100f,
+            min = 0f,
+            max = 200f,
+            steps = 19,
+            displayAsPercent = true,
+            token = "RL_SMOOTH_GLOW",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Slider(
+            key = "unsung",
+            title = "Unsung Brightness",
+            description = "How bright words are before they are sung",
+            default = 100f,
+            min = 50f,
+            max = 200f,
+            steps = 14,
+            displayAsPercent = true,
+            token = "RL_SMOOTH_UNSUNG",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Slider(
+            key = "fade",
+            title = "Line Fade",
+            description = "How much lines fade out the further they are from the current one",
+            default = 100f,
+            min = 0f,
+            max = 200f,
+            steps = 19,
+            displayAsPercent = true,
+            token = "RL_SMOOTH_FADE",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+        OptionSpec.Choice(
+            key = "scroll",
+            title = "Line Change",
+            description = "Flowing moves the lines one after another. TIDAL keeps the original scroll.",
+            entries = listOf("Flowing", "TIDAL"),
+            values = listOf("0x1", "0x0"),
+            defaultIndex = 0,
+            token = "RL_SMOOTH_SCROLL",
+        ),
+        OptionSpec.Slider(
+            key = "offset",
+            title = "Sync Offset",
+            description = "Use a positive value if the lyrics come too late, a negative one if they come too early",
+            default = 0f,
+            min = -500f,
+            max = 500f,
+            steps = 39,
+            unit = "ms",
+            token = "RL_SMOOTH_OFFSET",
+            encode = SmaliEncode(EncodeKind.IntValue),
+        ),
+    ),
+)
+
 const val NOTHING_MODE_PATCH_ID = "nothing-mode"
 const val NOTHING_TYPE_OPTION = "type"
 
@@ -312,6 +406,51 @@ val NOTHING_REFRESH_PATCH_SPEC = PatchSpec(
     category = PatchSpec.CATEGORY_PATCH,
 )
 
+const val DISCORD_PRESENCE_PATCH_ID = "discord-presence"
+
+val DISCORD_PRESENCE_PATCH_SPEC = PatchSpec(
+    id = DISCORD_PRESENCE_PATCH_ID,
+    order = 996,
+    title = "Discord Rich Presence",
+    description = "Shows what you listen to on your Discord profile. Needs the Discord app installed and signed in on this phone. Can be turned off in TIDAL's settings. Idea by Inrixia.",
+    // Off by default, because it makes public what the user listens to
+    defaultEnabled = false,
+    category = PatchSpec.CATEGORY_INTEGRATION,
+    advancedOptions = listOf(
+        OptionSpec.Choice(
+            key = "status",
+            title = "Status Text",
+            description = "What Discord shows after \"Listening to\"",
+            entries = listOf("Track by Artist", "Artist - Track", "Track", "Artist", "Album", "TIDAL"),
+            values = listOf("{track} by {artist}", "{artist} - {track}", "{track}", "{artist}", "{album}", "TIDAL"),
+            defaultIndex = 0,
+            inline = true,
+            token = "RL_DISCORD_TEXT",
+        ),
+        OptionSpec.Toggle(
+            key = "paused",
+            title = "Display When Paused",
+            description = "Keeps the activity up, marked as paused, while the music is paused",
+            default = true,
+            token = "RL_DISCORD_PAUSED",
+        ),
+        OptionSpec.Toggle(
+            key = "artistIcon",
+            title = "Display Artist Icon",
+            description = "Shows the artist's picture next to the cover",
+            default = true,
+            token = "RL_DISCORD_ARTIST",
+        ),
+        OptionSpec.Toggle(
+            key = "playlistButton",
+            title = "Display Playlist Button",
+            description = "Adds a button that opens the playlist you are playing, if it is public",
+            default = true,
+            token = "RL_DISCORD_PLAYLIST",
+        ),
+    ),
+)
+
 const val KARAOKE_NPU_PATCH_ID = "karaoke-npu"
 
 val KARAOKE_NPU_PATCH_SPEC = PatchSpec(
@@ -326,10 +465,12 @@ val KARAOKE_NPU_PATCH_SPEC = PatchSpec(
 fun List<PatchSpec>.withLocalKaraokePatch(): List<PatchSpec> {
     var result = this
     if (none { it.id == BEAT_PULSE_PATCH_ID }) result = result + BEAT_PULSE_PATCH_SPEC
+    if (none { it.id == SMOOTH_LYRICS_PATCH_ID }) result = result + SMOOTH_LYRICS_PATCH_SPEC
     if (NothingPhone.isNothing) {
         if (none { it.id == NOTHING_MODE_PATCH_ID }) result = result + NOTHING_MODE_PATCH_SPEC
         if (none { it.id == NOTHING_REFRESH_PATCH_ID }) result = result + NOTHING_REFRESH_PATCH_SPEC
     }
+    if (none { it.id == DISCORD_PRESENCE_PATCH_ID }) result = result + DISCORD_PRESENCE_PATCH_SPEC
     if (none { it.id == AVRCP_SEEK_PATCH_ID }) result = result + AVRCP_SEEK_PATCH_SPEC
     if (none { it.id == KARAOKE_NPU_PATCH_ID }) result = result + KARAOKE_NPU_PATCH_SPEC
     return result

@@ -1,0 +1,70 @@
+--- a/com/aspiro/wamp/player/MusicService.smali
++++ b/com/aspiro/wamp/player/MusicService.smali
+@@ -2200,18 +2200,34 @@
+     iget-object v2, p0, Lcom/aspiro/wamp/player/MusicService;->A:Landroid/support/v4/media/session/MediaSessionCompat;
+ 
+     .line 91
+     .line 92
+     const/4 v3, 0x1
+ 
+     .line 93
+     invoke-virtual {v2, v3}, Landroid/support/v4/media/session/MediaSessionCompat;->setActive(Z)V
++
++    move-object v4, p0
++
++    iget-object v5, p0, Lcom/aspiro/wamp/player/MusicService;->A:Landroid/support/v4/media/session/MediaSessionCompat;
++
++    iget-object v6, p0, Lcom/aspiro/wamp/player/MusicService;->f:Lzh/e;
++
++    const-string v7, "__RL_DISCORD_TEXT__"
++
++    const/4 v8, __RL_DISCORD_PAUSED__
++
++    const/4 v9, __RL_DISCORD_ARTIST__
++
++    const/4 v10, __RL_DISCORD_PLAYLIST__
++
++    invoke-static/range {v4 .. v10}, Lradiant/DiscordPresence;->start(Landroid/content/Context;Landroid/support/v4/media/session/MediaSessionCompat;Ljava/lang/Object;Ljava/lang/String;ZZZ)V
+ 
+     .line 94
+     .line 95
+     .line 96
+     iget-object v2, p0, Lcom/aspiro/wamp/player/MusicService;->A:Landroid/support/v4/media/session/MediaSessionCompat;
+ 
+     .line 97
+     .line 98
+     new-instance v4, Landroid/os/Bundle;
+ 
+--- a/com/aspiro/wamp/playqueue/source/model/b.smali
++++ b/com/aspiro/wamp/playqueue/source/model/b.smali
+@@ -407,13 +407,15 @@
+ .method public static final f(Lcom/aspiro/wamp/model/Playlist;Lcom/tidal/android/navigation/NavigationInfo;)Lcom/aspiro/wamp/playqueue/source/model/PlaylistSource;
+     .locals 3
+ 
+     .line 1
+     invoke-virtual {p0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
++
++    invoke-static {p0}, Lradiant/DiscordPresence;->playlist(Lcom/aspiro/wamp/model/Playlist;)V
+ 
+     .line 2
+     .line 3
+     .line 4
+     new-instance v0, Lcom/aspiro/wamp/playqueue/source/model/PlaylistSource;
+ 
+     .line 5
+     .line 6
+--- a/km/a.smali
++++ b/km/a.smali
+@@ -547,10 +547,12 @@
+     invoke-virtual {v0, v1}, Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z
+ 
+     .line 152
+     .line 153
+     .line 154
+     :cond_5
++    invoke-static {v0}, Lradiant/DiscordSwitch;->add(Ljava/util/ArrayList;)V
++
+     return-object v0
+ .end method
+ 
+ .method public final b()Lio/reactivex/Observable;

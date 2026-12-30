@@ -4,8 +4,9 @@
 > ([original repository](https://github.com/meowarex/rl-mobile)). It is not an official build, so please do not
 > report its problems to meowarex.
 >
-> It adds on-device karaoke for Snapdragon and other phones, the Beat Pulse player background, Nothing Mode and
-> Bluetooth seek. Download it from the [releases](https://github.com/itzzexcel/rl-mobile/releases/latest).
+> It adds on-device karaoke for Snapdragon and other phones, the Beat Pulse player background, Smooth Lyrics,
+> Nothing Mode, Discord Rich Presence and Bluetooth seek. Download it from the
+> [releases](https://github.com/itzzexcel/rl-mobile/releases/latest).
 
 A Manager app for Android that patches TIDAL to bring the Radiant Lyrics experience to mobile.
 
@@ -151,4 +152,5 @@ TIDAL app itself is not covered by this licence and remains the property of its 
 
 ## Credits
 
-Inrixia — TidaLuna framework
+Inrixia — TidaLuna framework, and the idea and design of Discord Rich Presence, from the
+[DiscordRPC](https://github.com/Inrixia/luna-plugins/tree/master/plugins/DiscordRPC) plugin

@@ -10,6 +10,8 @@ Only change these unless the user asks for more:
 - `Manager/app/src/main/assets/karaoke-patch/` and `Manager/app/src/main/assets/avrcp-seek-patch/`
 - `Manager/app/src/main/assets/beat-pulse-patch/` and `Manager/app/src/main/assets/nothing-mode-patch/`, with their
   sources in `tools/beat-pulse-build/` and `tools/nothing-mode-build/`, and `Manager/.../rlmobile/nothing/`
+- `Manager/app/src/main/assets/smooth-lyrics-patch/`, with its source in `tools/smooth-lyrics-build/`
+- `Manager/app/src/main/assets/discord-presence-patch/`, with its source in `tools/discord-presence-build/`
 - `Manager/app/src/main/kotlin/com/meowarex/rlmobile/karaoke/`
 - `KaraokePatchControls.kt` and `BluetoothSeekPatchControls.kt` in `ui/screens/patchopts/components/`
 - `tools/karaoke-audio-build/`, `scripts/quantize_kara2_qnn.py`, `scripts/check_tidal_compat.py`
@@ -73,12 +75,37 @@ AVRCP patch is optional: it is skipped with a line in the log.
   `BeatScene` draws the background. `BeatLiquid` is only for when there is no cover.
   The sound comes from what is written to the `AudioTrack`; `BeatTap` works out which moment is being heard. Bass,
   voice and hits lead the movement and the beat grid only adds weight. Light must never flash quickly, and greys must
-  stay neutral. Test with `tools/beat-pulse-build/test/run.sh`, optionally with mono 16 bit 44.1 kHz files.
+  stay neutral. `BeatLook.gain` makes the light of the background follow that of the cover along a straight line. It
+  repeats the maths of `GRADE` in `BeatScene`: change both together.
+  `deep` and `lean` only act on muted covers, and must stay neutral on vivid ones.
+  Test with `tools/beat-pulse-build/test/run.sh`, optionally with mono 16 bit 44.1 kHz files.
+- Smooth Lyrics goes on top of `lyrics-rl-api-render.patch` and never edits it: it swaps the call to `RLLyrics.render`,
+  wraps the line's modifier and replaces the list's scroll. `SmoothLyrics` reads the words and times from `WordLyrics`
+  and draws them with `SmoothLine`; the text is laid out once and nothing recomposes while it plays. Translations,
+  breaks, right-to-left text and the Line and Word styles still go to upstream's renderer.
+  - Move a line with its layer and not with the canvas, because clipped text outside of its layer is not drawn.
+  - The list moves on a little before the next line is sung. It gets there one frame after it is asked to, so subtract
+    `behind()` until then or every line change flashes.
+  - `zoom` turns TIDAL's own enlargement off for the lines drawn here. With both, the scale also multiplies the
+    movement and the line jumps.
+  - Lines of the singer on the right need the full width, or a single row stays on the left.
+  - `loading` keeps lyrics that Radiant already has when TIDAL starts the same track in another player. They would
+    otherwise load forever.
+  - Unsung words imitate white added to the background, using the colour in `BeatScene.shade` if Beat Pulse is there.
+  - A class whose lines upstream has changed is skipped. `check_tidal_compat.py` applies upstream's patch first and also
+    checks the fields it reads. Test the clock and curves with `tools/smooth-lyrics-build/test/run.sh`, and line changes
+    with a screen recording, frame by frame: also after a seek, in a duet, and when returning to an earlier track.
 - Nothing Mode and Uncapped 120 Hz are only listed when `Build.MANUFACTURER` is `Nothing`, and their code checks it
   again. The typefaces are read from `/system/fonts` and must never be copied into the repo or the APK.
   Styles are marked with a font number that belongs to no resource, and the hook in `h20/a` answers for it.
 - `__RL_BEAT_DOTS__` in `beat-pulse.patch` is filled in by `SmaliPatchStep`: 0 liquid, 1 white dots, 3 coloured
   dots, 4 liquid with dots as an accent.
+- Discord Rich Presence binds from TIDAL's process to the service of the Discord app
+  (`com.discord.socialsdk.rpc.IDiscordRpcService`). Discord's own SDK is proprietary and must not be added, and an
+  account token must never be used. `DiscordRpc` writes the AIDL calls by hand: the transaction codes are their order in
+  the interface. The patch is off by default, and the playlist button only appears for public playlists.
+  `DiscordSwitch` adds a switch to the rows that `km/a` lists for TIDAL's audio settings.
+  `paused-icon` is an asset of the application whose id is in `DiscordPresence.java`. Logs use the tag `RLDiscord`.
 
 ## Updates and releases
 

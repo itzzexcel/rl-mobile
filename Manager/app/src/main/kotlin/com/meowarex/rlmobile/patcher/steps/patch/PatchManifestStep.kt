@@ -6,6 +6,7 @@ import com.meowarex.rlmobile.patcher.steps.StepGroup
 import com.meowarex.rlmobile.patcher.steps.base.Step
 import com.meowarex.rlmobile.patcher.steps.download.CopyDependenciesStep
 import com.meowarex.rlmobile.patcher.util.ManifestPatcher
+import com.meowarex.rlmobile.ui.screens.patchopts.DISCORD_PRESENCE_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.PatchOptions
 import com.github.diamondminer88.zip.ZipReader
 import com.github.diamondminer88.zip.ZipWriter
@@ -33,6 +34,9 @@ class PatchManifestStep(private val options: PatchOptions) : Step() {
             .firstOrNull { it.id == "PebbleIntegration" }?.defaultEnabled ?: false
         val enablePebbleIntegration = options.patchStates["PebbleIntegration"] ?: pebbleDefault
 
+        val enableDiscordPresence = container.getStep<SmaliPatchStep>().specs
+            .any { it.id == DISCORD_PRESENCE_PATCH_ID && options.isEnabled(it) }
+
         val patchedManifest = ManifestPatcher.patchManifest(
             manifestBytes = manifest,
             packageName = options.packageName,
@@ -40,6 +44,7 @@ class PatchManifestStep(private val options: PatchOptions) : Step() {
             debuggable = options.debuggable,
             enableWazeIntegration = enableWazeIntegration,
             enablePebbleIntegration = enablePebbleIntegration,
+            enableDiscordPresence = enableDiscordPresence,
         )
 
         container.log("Repacking apk with patched manifest")

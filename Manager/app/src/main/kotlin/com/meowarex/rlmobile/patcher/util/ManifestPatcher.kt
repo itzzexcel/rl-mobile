@@ -21,6 +21,8 @@ object ManifestPatcher {
     private const val WAZE_PACKAGE = "com.waze"
     private const val WAZE_INIT_RECEIVER = "radiant.WazeInitReceiver"
     private const val WAZE_ACTION_INIT = "com.waze.sdk.audio.ACTION_INIT"
+    // Discord Rich Presence binds to the Discord app
+    private const val DISCORD_PACKAGE = "com.discord"
     // Pebble & Karaoke bridges bind to the Manager
     private const val MANAGER_PACKAGE = "com.meowarex.rlmobile"
 
@@ -38,6 +40,7 @@ object ManifestPatcher {
         debuggable: Boolean,
         enableWazeIntegration: Boolean,
         enablePebbleIntegration: Boolean,
+        enableDiscordPresence: Boolean = false,
     ): ByteArray {
         // Extract original package name to rewrite every reference to it
         // (permissions, provider authorities) to the new packageName.
@@ -101,7 +104,8 @@ object ManifestPatcher {
                             "queries" -> object : NodeVisitor(nv) {
                                 private var hasWazePackage = false
                                 private var hasManagerPackage = false
-                                private val missingKaraokeManagers = KARAOKE_MANAGER_PACKAGES.toMutableList()
+                                private val missingPackages =
+                                    (KARAOKE_MANAGER_PACKAGES + listOfNotNull(DISCORD_PACKAGE.takeIf { enableDiscordPresence })).toMutableList()
 
                                 override fun child(ns: String?, name: String): NodeVisitor {
                                     val visitor = super.child(ns, name)
@@ -121,7 +125,7 @@ object ManifestPatcher {
                                                 if (name == "name" && value == MANAGER_PACKAGE) {
                                                     hasManagerPackage = true
                                                 }
-                                                if (name == "name") missingKaraokeManagers.remove(value)
+                                                if (name == "name") missingPackages.remove(value)
                                                 super.attr(ns, name, resourceId, type, value)
                                             }
                                         }
@@ -155,14 +159,14 @@ object ManifestPatcher {
                                             end()
                                         }
                                     }
-                                    for (manager in missingKaraokeManagers) {
+                                    for (missing in missingPackages) {
                                         super.child(null, "package").apply {
                                             attr(
                                                 ANDROID_NAMESPACE,
                                                 "name",
                                                 android.R.attr.name,
                                                 TYPE_STRING,
-                                                manager,
+                                                missing,
                                             )
                                             end()
                                         }

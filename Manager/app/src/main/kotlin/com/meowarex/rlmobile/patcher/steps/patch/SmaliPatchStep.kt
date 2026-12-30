@@ -11,9 +11,11 @@ import com.meowarex.rlmobile.patcher.steps.download.CopyDependenciesStep
 import com.meowarex.rlmobile.patcher.steps.download.DownloadPatchesStep
 import com.meowarex.rlmobile.ui.screens.patchopts.AVRCP_SEEK_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.BEAT_PULSE_PATCH_ID
+import com.meowarex.rlmobile.ui.screens.patchopts.DISCORD_PRESENCE_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_MODE_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_REFRESH_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.NOTHING_TYPE_OPTION
+import com.meowarex.rlmobile.ui.screens.patchopts.SMOOTH_LYRICS_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.OptionSpec
 import com.meowarex.rlmobile.ui.screens.patchopts.KARAOKE_NPU_PATCH_ID
 import com.meowarex.rlmobile.ui.screens.patchopts.PatchManifest
@@ -267,6 +269,48 @@ class SmaliPatchStep(
             }
         } else {
             container.log("Skipping disabled local patch: Beat Pulse")
+        }
+
+        // Bundle the local Smooth Lyrics patch when enabled. It goes on top of upstream's lyrics renderer
+        val smoothSpec = specs.firstOrNull { it.id == SMOOTH_LYRICS_PATCH_ID }
+        if (smoothSpec != null && options.isEnabled(smoothSpec) && patches.any { it.fullClassName.endsWith("/composables/u1") }) {
+            try {
+                val radiantDir = smaliDir.resolve("radiant").apply { mkdirs() }
+                for (name in context.assets.list("smooth-lyrics-patch/radiant").orEmpty()) {
+                    if (!name.endsWith(".smali")) continue
+                    context.assets.open("smooth-lyrics-patch/radiant/$name").use { input ->
+                        radiantDir.resolve(name).outputStream().use { input.copyTo(it) }
+                    }
+                }
+                loadBundledAssetPatches(
+                    "smooth-lyrics-patch", patches, container, optional = true, substitutions = substitutions,
+                )
+            } catch (t: Throwable) {
+                container.log("Skipping bundled Smooth Lyrics patch (${t.message})")
+            }
+        } else {
+            container.log("Skipping local patch: Smooth Lyrics (off, or Radiant's lyrics are)")
+        }
+
+        // Bundle the local Discord Rich Presence patch when enabled
+        val discordSpec = specs.firstOrNull { it.id == DISCORD_PRESENCE_PATCH_ID }
+        if (discordSpec != null && options.isEnabled(discordSpec)) {
+            try {
+                val radiantDir = smaliDir.resolve("radiant").apply { mkdirs() }
+                for (name in context.assets.list("discord-presence-patch/radiant").orEmpty()) {
+                    if (!name.endsWith(".smali")) continue
+                    context.assets.open("discord-presence-patch/radiant/$name").use { input ->
+                        radiantDir.resolve(name).outputStream().use { input.copyTo(it) }
+                    }
+                }
+                loadBundledAssetPatches(
+                    "discord-presence-patch", patches, container, optional = true, substitutions = substitutions,
+                )
+            } catch (t: Throwable) {
+                container.log("Skipping bundled Discord Rich Presence patch (${t.message})")
+            }
+        } else {
+            container.log("Skipping disabled local patch: Discord Rich Presence")
         }
 
         // Bundle local Bluetooth AVRCP Fast Forward / Rewind MediaSession patch when enabled
