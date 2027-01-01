@@ -55,7 +55,7 @@ val nnapiRuntime: Configuration by configurations.creating { isTransitive = fals
 val extractNnapiRuntime = tasks.register<ExtractNnapiRuntime>("extractNnapiRuntime") { aar.from(nnapiRuntime) }
 
 // Fork identity. Raise forkBuild for every release: the Manager compares it with the "-karaoke.<n>" release tags
-val forkBuild = 7
+val forkBuild = 8
 
 // Signing key of this fork, kept outside the repo: storeFile, storePassword, keyAlias, keyPassword
 val forkSigning = Properties().apply {
