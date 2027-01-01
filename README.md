@@ -28,6 +28,21 @@ Everything in Radiant Lyrics, plus the patches below. Each one can be turned on 
 | [Discord Rich Presence](#discord-rich-presence) | What you listen to, on your Discord profile | Any phone with Discord |
 | [Bluetooth seek](#bluetooth-seek) | Skip 10 seconds from your headphones | Headphones that send those keys |
 
+### Compatible with meowarex's patches
+
+Both sets of patches are made to live together in the same patched TIDAL. Choose any mix of them in this fork's Manager.
+
+- **meowarex's patches are not modified.** Everything in [`patches/`](patches), and the source of the Radiant Lyrics
+  extensions, is the same as in the [original repository](https://github.com/meowarex/rl-mobile).
+- This fork's patches are separate files, applied after meowarex's and on top of them.
+- If one of them no longer fits a new version, the part that does not fit is skipped and meowarex's patch stays as it
+  is. Karaoke is the exception: patching stops, and works again with Karaoke turned off.
+- Smooth Lyrics is the only one that takes over something from Radiant Lyrics: it draws the syllable lyrics, so Rising
+  Words and Lyrics Glow have no effect while it is on. Turn it off to get the original look back.
+
+What did change is the Manager app, which needed some edits to list and apply the extra patches and to update from this
+repository.
+
 ### Karaoke
 
 Splits the song into lead vocals, backing vocals and instrumental while it plays. Each part has its own volume, mute
