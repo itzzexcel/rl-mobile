@@ -4,11 +4,67 @@
 > ([original repository](https://github.com/meowarex/rl-mobile)). It is not an official build, so please do not
 > report its problems to meowarex.
 >
-> It adds on-device karaoke for Snapdragon and other phones, the Beat Pulse player background, Smooth Lyrics,
-> Nothing Mode, Discord Rich Presence and Bluetooth seek. Download it from the
-> [releases](https://github.com/itzzexcel/rl-mobile/releases/latest).
+> **[Download](https://github.com/itzzexcel/rl-mobile/releases/latest)** ·
+> **[What this fork adds](#what-this-fork-adds)** · **[Installation](#installation)**
 
 A Manager app for Android that patches TIDAL to bring the Radiant Lyrics experience to mobile.
+
+## What this fork adds
+
+Everything in Radiant Lyrics, plus the patches below. Each one can be turned on or off in the Manager before patching.
+
+| Patch | What you get | Works on |
+| --- | --- | --- |
+| [Karaoke](#karaoke) | Turn the singer down in any song, live | Snapdragon, Exynos and Tensor |
+| [Smooth Lyrics](#smooth-lyrics) | Syllable lyrics that flow instead of stepping | Any phone |
+| [Beat Pulse](#beat-pulse) | A player background that moves with the music | Android 13 or later |
+| [Nothing Mode](#nothing-mode) | A player that looks like part of Nothing OS | Nothing phones |
+| [Discord Rich Presence](#discord-rich-presence) | What you listen to, on your Discord profile | Any phone with Discord |
+| [Bluetooth seek](#bluetooth-seek) | Skip 10 seconds from your headphones | Headphones that send those keys |
+
+### Karaoke
+
+Splits the song into lead vocals, backing vocals and instrumental while it plays. Each part has its own volume, mute
+and solo in a menu on the player.
+
+- The separation runs on your phone's NPU. Your music is not uploaded anywhere.
+- Needs a recent Snapdragon, Exynos or Tensor chip. MediaTek is not supported yet.
+- Download the two models once in the Manager, and keep the Manager installed: it does the separating.
+
+### Smooth Lyrics
+
+Draws Radiant's syllable lyrics on every frame your screen can show. Light runs through each word with a soft edge,
+words rise as they are sung, held notes glow, and lines follow one another when the lyrics move on. Duets keep each
+singer on their own side.
+
+- Adjustable: edge softness, word lift, glow, brightness of unsung words, line fade, line change and sync.
+- Needs Syllable sync. Word and Line sync, translations and right-to-left text keep Radiant's own look.
+
+### Beat Pulse
+
+Turns the cover into a moving background that follows the bass, the voice and the hits of the song. Its brightness,
+blur and contrast are chosen for each cover.
+
+- Adjustable: strength and sync. Bluetooth delay is compensated when Android reports it.
+
+### Nothing Mode
+
+Only offered on Nothing phones. It uses the typefaces that are already on your phone for the title, artist and times,
+and can draw the Beat Pulse background with dots: as an accent, white or coloured. **Uncapped 120 Hz** is a separate
+patch that keeps TIDAL at the fastest refresh rate, at the cost of some battery.
+
+### Discord Rich Presence
+
+Shows the track, artist and cover on your Discord profile through the Discord app on your phone. It never asks for your
+Discord password or token.
+
+- Off by default, because it makes public what you listen to. You can also switch it off in TIDAL's settings.
+- Adjustable: status text, paused state, artist picture and a button to the playlist, if it is public.
+
+### Bluetooth seek
+
+Fast forward and rewind 10 seconds with headphones and car controls that send those Bluetooth keys. On Nothing
+Headphone (1), holding the paddle goes through the Nothing X app instead, which needs notification access.
 
 ## What it does?
 
@@ -48,7 +104,7 @@ This project is not affiliated with TIDAL in any way. Use at your own risk.
 - Paid TIDAL Account
 
 ### Steps
-1. Download the latest `rl-manager.apk` from [Releases](../../releases/latest)
+1. Download `rl-karaoke-manager.apk` from the [latest release](https://github.com/itzzexcel/rl-mobile/releases/latest)
 2. Install it (allow unknown sources if prompted)
 3. Open the Manager & follow the instructions in the app
 4. Install the patched TIDAL APK when prompted
@@ -57,7 +113,7 @@ This project is not affiliated with TIDAL in any way. Use at your own risk.
 ## Building from Source
 
 ```bash
-git clone https://github.com/meowarex/rl-mobile
+git clone https://github.com/itzzexcel/rl-mobile
 cd rl-mobile/Manager
 ./gradlew :app:assembleDebug
 ```
@@ -154,3 +210,5 @@ TIDAL app itself is not covered by this licence and remains the property of its 
 
 Inrixia — TidaLuna framework, and the idea and design of Discord Rich Presence, from the
 [DiscordRPC](https://github.com/Inrixia/luna-plugins/tree/master/plugins/DiscordRPC) plugin
+
+[Ultimate Vocal Remover](https://github.com/TRvlvr/model_repo) — the MDX-Net models that Karaoke uses
