@@ -22,7 +22,7 @@ Everything in Radiant Lyrics, plus the patches below. Each one can be turned on 
 | Patch | What you get | Works on |
 | --- | --- | --- |
 | [Karaoke](#karaoke) | Turn the singer down in any song, live | Snapdragon, Exynos and Tensor |
-| [Smooth Lyrics](#smooth-lyrics) | Syllable lyrics that flow instead of stepping | Any phone |
+| [Smooth Lyrics](#smooth-lyrics) | Another style for Radiant's syllable lyrics | Any phone |
 | [Beat Pulse](#beat-pulse) | A player background that moves with the music | Android 13 or later |
 | [Nothing Mode](#nothing-mode) | A player that looks like part of Nothing OS | Nothing phones |
 | [Discord Rich Presence](#discord-rich-presence) | What you listen to, on your Discord profile | Any phone with Discord |
@@ -37,8 +37,8 @@ Both sets of patches are made to live together in the same patched TIDAL. Choose
 - This fork's patches are separate files, applied after meowarex's and on top of them.
 - If one of them no longer fits a new version, the part that does not fit is skipped and meowarex's patch stays as it
   is. Karaoke is the exception: patching stops, and works again with Karaoke turned off.
-- Smooth Lyrics is the only one that takes over something from Radiant Lyrics: it draws the syllable lyrics, so Rising
-  Words and Lyrics Glow have no effect while it is on. Turn it off to get the original look back.
+- Smooth Lyrics and Radiant's Rising Words and Lyrics Glow are two styles for the same syllable lyrics, so only one shows
+  at a time. Pick the one you like: with Smooth Lyrics off, Radiant's effects work as always.
 
 What did change is the Manager app, which needed some edits to list and apply the extra patches and to update from this
 repository.
@@ -58,12 +58,15 @@ and solo in a menu on the player.
 
 ### Smooth Lyrics
 
-Draws Radiant's syllable lyrics on every frame your screen can show. Light runs through each word with a soft edge,
-words rise as they are sung, held notes glow, and lines follow one another when the lyrics move on. Duets keep each
-singer on their own side.
+An optional style for the syllable lyrics of Radiant Lyrics, and only possible thanks to them. The lyrics, their timing
+and the duets come from the Radiant Lyrics API, which is made and run by meowarex and is not part of this fork.
+
+Light runs through each word with a soft edge, words rise as they are sung, held notes glow, and lines follow one
+another when the lyrics move on.
 
 - Adjustable: edge softness, word lift, glow, brightness of unsung words, line fade, line change and sync.
-- Needs Syllable sync. Word and Line sync, translations and right-to-left text keep Radiant's own look.
+- Works with Syllable sync. Word and Line sync, translations and right-to-left text use Radiant's style.
+- Prefer Radiant's style for everything? Turn this patch off.
 
 ### Beat Pulse
 
@@ -232,6 +235,9 @@ Third-party components and their licences are listed in [`THIRD-PARTY.md`](THIRD
 TIDAL app itself is not covered by this licence and remains the property of its owners.
 
 ## Credits
+
+[meowarex](https://github.com/meowarex) — [Radiant Lyrics](https://radiant-lyrics.org), the project this fork is built
+on, and the Radiant Lyrics API that provides the lyrics
 
 Inrixia — TidaLuna framework, and the idea and design of Discord Rich Presence, from the
 [DiscordRPC](https://github.com/Inrixia/luna-plugins/tree/master/plugins/DiscordRPC) plugin
