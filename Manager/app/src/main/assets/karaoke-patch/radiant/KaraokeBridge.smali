@@ -809,7 +809,7 @@
     invoke-static {v3}, Lradiant/KaraokeButton;->syncState(Z)V
 
     .line 452
-    const-string v1, "Install Radiant Manager first"
+    const-string v1, "Install Afterglow Manager first"
 
     invoke-static {p0, v1}, Lradiant/KaraokeBridge;->toast(Landroid/content/Context;Ljava/lang/String;)V
 

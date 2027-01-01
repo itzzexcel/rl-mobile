@@ -258,7 +258,7 @@ public final class KaraokeMenu implements View.OnClickListener, View.OnApplyWind
             l.addView(stemRow(l, i, !stemsOk, anySolo));
         }
         if (!stemsOk) {
-            l.addView(hintRow(l, "Update Radiant Manager for backing/instrumental control"));
+            l.addView(hintRow(l, "Update Afterglow Manager for backing/instrumental control"));
         }
 
         View div = new View(c);

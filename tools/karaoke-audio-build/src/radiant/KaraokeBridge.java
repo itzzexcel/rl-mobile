@@ -449,7 +449,7 @@ public final class KaraokeBridge {
                 Log.w(TAG, "KaraokeRelayService not reachable; disabling");
                 enabled = false;
                 KaraokeButton.syncState(false);
-                toast(app, "Install Radiant Manager first");
+                toast(app, "Install Afterglow Manager first");
             }
         }
     }

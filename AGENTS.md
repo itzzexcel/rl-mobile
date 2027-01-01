@@ -3,6 +3,10 @@
 This is itzzexcel's fork of `meowarex/rl-mobile`. The Manager (`Manager/`) patches TIDAL for Android at
 the smali level. Upstream decides which TIDAL version is targeted (`tidalVersionCode` in `patches/data.json`).
 
+The fork is shown to people as Afterglow, and its app as Afterglow Manager. The repo, the package name, the release tags
+and `rl-karaoke-manager.apk` keep their names, because installed Managers update through them. Radiant Lyrics keeps its
+own name wherever it is upstream's work.
+
 ## What belongs to this fork
 
 Only change these unless the user asks for more:
@@ -114,7 +118,7 @@ AVRCP patch is optional: it is skipped with a line in the log.
   after the checker passes.
 - Manager updates come from this fork's GitHub releases. To make one: raise `forkBuild` in `build.gradle.kts` and push
   the tag `v<versionName>-karaoke.<forkBuild>`. Sign the APK of the draft, attach it as `rl-karaoke-manager.apk`,
-  remove the unsigned one and publish. Do not publish unless the user asks.
+  remove the unsigned one, title it `Afterglow <forkBuild>` and publish. Do not publish unless the user asks.
 - The quantized models are downloaded from the release tag in `ModelCatalog.kt` (`karaoke-models-a16w8pc`). Upload
   new models before the Manager that needs them, under a new tag and file name so that older Managers keep working.
 - The signing key is never in the repo. Without it, Gradle silently signs release builds with the debug key, and

@@ -899,7 +899,7 @@
     if-nez v3, :cond_5d
 
     .line 261
-    const-string v2, "Update Radiant Manager for backing/instrumental control"
+    const-string v2, "Update Afterglow Manager for backing/instrumental control"
 
     invoke-static {v0, v2}, Lradiant/KaraokeMenu;->hintRow(Landroid/view/ViewGroup;Ljava/lang/String;)Landroid/view/View;
 

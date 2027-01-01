@@ -1,15 +1,16 @@
-# Radiant Lyrics Mobile
+# Afterglow
 
-> **This is a modified fork by itzzexcel.** Based on [Radiant Lyrics](https://radiant-lyrics.org) by meowarex
-> ([original repository](https://github.com/meowarex/rl-mobile)). It is not an official build, so please do not
-> report its problems to meowarex.
+**A fork of rl-mobile, based on [Radiant Lyrics](https://radiant-lyrics.org) by meowarex.**
+
+> This is a modified version by itzzexcel of the [original repository](https://github.com/meowarex/rl-mobile). It is not
+> an official build, so please do not report its problems to meowarex.
 >
 > **[Download](https://github.com/itzzexcel/rl-mobile/releases/latest)** ·
-> **[What this fork adds](#what-this-fork-adds)** · **[Installation](#installation)**
+> **[What Afterglow adds](#what-afterglow-adds)** · **[Installation](#installation)**
 
 A Manager app for Android that patches TIDAL to bring the Radiant Lyrics experience to mobile.
 
-## What this fork adds
+## What Afterglow adds
 
 Everything in Radiant Lyrics, plus the patches below. Each one can be turned on or off in the Manager before patching.
 
@@ -30,11 +31,11 @@ Everything in Radiant Lyrics, plus the patches below. Each one can be turned on 
 
 ### Compatible with meowarex's patches
 
-Both sets of patches are made to live together in the same patched TIDAL. Choose any mix of them in this fork's Manager.
+Both sets of patches are made to live together in the same patched TIDAL. Choose any mix of them in Afterglow Manager.
 
 - **meowarex's patches are not modified.** Everything in [`patches/`](patches), and the source of the Radiant Lyrics
   extensions, is the same as in the [original repository](https://github.com/meowarex/rl-mobile).
-- This fork's patches are separate files, applied after meowarex's and on top of them.
+- Afterglow's patches are separate files, applied after meowarex's and on top of them.
 - If one of them no longer fits a new version, the part that does not fit is skipped and meowarex's patch stays as it
   is. Karaoke is the exception: patching stops, and works again with Karaoke turned off.
 - Smooth Lyrics and Radiant's Rising Words and Lyrics Glow are two styles for the same syllable lyrics, so only one shows
