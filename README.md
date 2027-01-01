@@ -13,6 +13,12 @@ A Manager app for Android that patches TIDAL to bring the Radiant Lyrics experie
 
 Everything in Radiant Lyrics, plus the patches below. Each one can be turned on or off in the Manager before patching.
 
+<p align="center">
+  <img src=".github/assets/smooth-lyrics.webp" width="300" alt="Lyrics lighting up word by word over a moving background">
+  <br>
+  <em>Smooth Lyrics and Beat Pulse</em>
+</p>
+
 | Patch | What you get | Works on |
 | --- | --- | --- |
 | [Karaoke](#karaoke) | Turn the singer down in any song, live | Snapdragon, Exynos and Tensor |
@@ -26,6 +32,10 @@ Everything in Radiant Lyrics, plus the patches below. Each one can be turned on 
 
 Splits the song into lead vocals, backing vocals and instrumental while it plays. Each part has its own volume, mute
 and solo in a menu on the player.
+
+<p align="center">
+  <img src=".github/assets/karaoke-menu.png" width="360" alt="Karaoke menu with lead vocals, backing vocals and instrumental">
+</p>
 
 - The separation runs on your phone's NPU. Your music is not uploaded anywhere.
 - Needs a recent Snapdragon, Exynos or Tensor chip. MediaTek is not supported yet.
